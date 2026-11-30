@@ -1,8 +1,8 @@
 # Multi-Source Batch Ingestion Framework
 
-Day 12 adds reusable data-quality rules, persisted validation evidence and a blocking
-publication gate alongside normalization and the PostgreSQL, HTTP/JSON and CSV adapters.
-Additional source connectors, pipelines and orchestrators are not implemented.
+Day 13 adds an isolated Dagster asset graph and blocking asset checks alongside normalization,
+data-quality gates and the PostgreSQL, HTTP/JSON and CSV adapters.
+Airflow scheduling and additional source connectors are not implemented.
 No CI/CD is configured. See [local infrastructure](docs/design/local-infrastructure.md)
 for setup, service endpoints and the outstanding live Docker verification.
 See [metadata model](docs/design/metadata-model.md) for schema design, migrations,
@@ -23,6 +23,8 @@ See [normalization pipeline](docs/design/normalization-pipeline.md) for source m
 conversion rules, rejected rows, staging Parquet and deterministic retry behavior.
 See [data quality](docs/design/data-quality.md) for reusable rules, warning/blocking
 thresholds, PostgreSQL summaries, rejected evidence and publication gating.
+See [Dagster batch assets](docs/design/dagster-assets.md) for the isolated runtime,
+asset graph, blocking checks, shared resources and bounded Airflow-facing CLI.
 
 ## Prerequisites and setup
 
@@ -63,7 +65,8 @@ and setuptools 80.9.0 for builds. Transitive dependencies are resolved by pip;
 these direct pins are not a fully locked dependency graph.
 
 Airflow and Dagster are deliberately not installed in the shared environment.
-Their future service environments must define their own compatible pins and constraints.
+Dagster has its own compatible pin and environment under `orchestration/dagster`;
+the future Airflow service must define its own pins and constraints.
 When updating a pin, resolve and validate it on Python 3.12 before committing the change.
 
 ## Local commands
@@ -76,6 +79,7 @@ Run from the repository root with the virtual environment active:
 | `make lint` | `python -m ruff check .` then `python -m ruff format --check .` |
 | `make format` | `python -m ruff format .` |
 | `make test-unit` | `python -m pytest tests/unit` |
+| `make test-dagster` | Run isolated Dagster tests with `DAGSTER_PYTHON` |
 | `make test-metadata` | PostgreSQL integration tests with `TEST_DATABASE_URL` |
 | `make test-storage` | MinIO integration tests with `TEST_MINIO_*` variables |
 
@@ -110,7 +114,7 @@ come from the ignored root `.env`; override `ENV_FILE` or `COMPOSE_FILE` as need
 | `app/recovery` | Retry and checkpoint behavior |
 | `app/common` | Small shared utilities |
 | `orchestration/airflow/dags` | Future Airflow DAGs |
-| `orchestration/dagster/{assets,jobs,resources}` | Future Dagster definitions |
+| `orchestration/dagster/{assets,jobs,resources}` | Isolated Dagster batch graph |
 | `infrastructure/{docker,postgres,minio}` | Future local service definitions |
 | `monitoring/{prometheus,grafana}` | Future observability configuration |
 | `tests/{unit,integration,recovery,fixtures}` | Tests and synthetic fixtures |

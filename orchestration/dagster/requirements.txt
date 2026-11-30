@@ -1,0 +1,2 @@
+# Dagster is isolated from the root application and future Airflow constraints.
+dagster==1.13.31

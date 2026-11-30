@@ -1,0 +1,71 @@
+"""Bounded Dagster entry point intended for Airflow subprocess invocation."""
+
+import argparse
+import os
+import re
+from collections.abc import Sequence
+from uuid import UUID
+
+from orchestration.dagster.definitions import defs
+
+_DATASET = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
+
+
+def _dataset(value: str) -> str:
+    if not _DATASET.fullmatch(value):
+        raise argparse.ArgumentTypeError("must match [a-z][a-z0-9_-]{0,62}")
+    if value != "orders":
+        raise argparse.ArgumentTypeError("only the canonical orders dataset is supported")
+    return value
+
+
+def _batch_id(value: str) -> str:
+    try:
+        parsed = UUID(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a UUID") from exc
+    if str(parsed) != value:
+        raise argparse.ArgumentTypeError("must use canonical UUID form")
+    return value
+
+
+def _positive_float(value: str) -> float:
+    parsed = float(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return parsed
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Materialize one bounded ingestion batch")
+    parser.add_argument("--dataset", required=True, type=_dataset)
+    parser.add_argument("--batch-id", required=True, type=_batch_id)
+    parser.add_argument(
+        "--freshness-hours",
+        type=_positive_float,
+        default=_positive_float(os.getenv("DAGSTER_FRESHNESS_HOURS", "24")),
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    result = defs.resolve_job_def("batch_asset_job").execute_in_process(
+        run_config={
+            "resources": {
+                "batch_selection": {
+                    "config": {
+                        "dataset": args.dataset,
+                        "batch_id": args.batch_id,
+                        "freshness_hours": args.freshness_hours,
+                    }
+                }
+            }
+        },
+        raise_on_error=False,
+    )
+    return 0 if result.success else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
