@@ -61,6 +61,9 @@ PostgreSQL sources. Repository updates lock the row, compare its version and rej
 backward, equal or stale advancement.
 Migration 5 adds `warning` to validation outcomes. Idempotent summary registration keeps
 the same `(batch, rule, attempt)` immutable and rejects conflicting retry content.
+Migration 6 adds the curated manifest URI and SHA-256, published record count and publication
+timestamp. An all-or-none constraint keeps final evidence complete, while the repository commits
+that evidence with publication and optional source checkpoints in one transaction.
 
 `MetadataRepository` uses bound values, allowlisted table names and quoted schema
 identifiers. Each method opens a transaction (or a savepoint inside a caller's

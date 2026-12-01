@@ -10,7 +10,9 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 from app.common.contracts.parquet import ORDER_SCHEMA
+from app.common.metadata.repository import MetadataRepository
 from app.common.storage.minio import MinioObjectStore
+from app.publication.safe import PublishCounts, PublishRequest, SafeBatchPublisher
 from orchestration.dagster.models import BatchRecord
 
 
@@ -29,10 +31,12 @@ class BatchMetadataStore:
                JOIN {}.source_config AS source ON source.id = batch.source_id
                WHERE batch.id = %s"""
         ).format(sql.Identifier(self.schema), sql.Identifier(self.schema))
-        with psycopg.connect(self.database_url, row_factory=dict_row) as connection:
-            with connection.cursor() as cursor:
-                cursor.execute(query, (batch_id,))
-                row = cursor.fetchone()
+        with (
+            psycopg.connect(self.database_url, row_factory=dict_row) as connection,
+            connection.cursor() as cursor,
+        ):
+            cursor.execute(query, (batch_id,))
+            row = cursor.fetchone()
         if row is None:
             raise KeyError(f"batch not found: {batch_id}")
         if row["logical_date"] is None:
@@ -46,6 +50,18 @@ class BatchMetadataStore:
             record_count=row["record_count"],
             created_at=row["created_at"],
         )
+
+    def assert_publishable(self, batch_id: UUID, **kwargs):
+        with psycopg.connect(self.database_url, autocommit=True) as connection:
+            return MetadataRepository(connection, self.schema).assert_publishable(
+                batch_id, **kwargs
+            )
+
+    def commit_publication(self, batch_id: UUID, **kwargs):
+        with psycopg.connect(self.database_url, autocommit=True) as connection:
+            return MetadataRepository(connection, self.schema).commit_publication(
+                batch_id, **kwargs
+            )
 
 
 class BatchObjectStore:
@@ -78,14 +94,26 @@ class BatchObjectStore:
             for key in keys
         )
 
-    def promote(self, keys: tuple[str, ...]) -> None:
-        for key in keys:
-            self.store.upload_if_absent(
-                "curated",
-                key,
-                self.store.download("staging", key),
-                content_type="application/vnd.apache.parquet",
-            )
+    def publish(
+        self,
+        metadata_store: BatchMetadataStore,
+        artifact,
+        *,
+        required_rules: tuple[str, ...],
+        validation_attempt: int,
+    ):
+        extracted = artifact.batch.record_count
+        request = PublishRequest(
+            batch_id=artifact.batch.batch_id,
+            dataset=artifact.batch.dataset,
+            source=artifact.batch.source,
+            logical_date=artifact.batch.logical_date,
+            staging_keys=artifact.object_keys,
+            counts=PublishCounts(extracted, artifact.row_count, extracted - artifact.row_count),
+            required_validation_rules=required_rules,
+            validation_attempt=validation_attempt,
+        )
+        return SafeBatchPublisher(self.store, metadata_store).publish(request)
 
 
 def _required_env(name: str) -> str:

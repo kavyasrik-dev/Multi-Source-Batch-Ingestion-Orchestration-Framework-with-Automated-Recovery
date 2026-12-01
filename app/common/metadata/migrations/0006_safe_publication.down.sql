@@ -1,0 +1,9 @@
+ALTER TABLE batch_manifest
+    DROP CONSTRAINT curated_manifest_uri_unique,
+    DROP CONSTRAINT curated_publication_complete,
+    DROP CONSTRAINT published_record_count_nonnegative,
+    DROP CONSTRAINT curated_manifest_checksum_format,
+    DROP COLUMN published_at,
+    DROP COLUMN published_record_count,
+    DROP COLUMN curated_manifest_checksum_sha256,
+    DROP COLUMN curated_manifest_uri;

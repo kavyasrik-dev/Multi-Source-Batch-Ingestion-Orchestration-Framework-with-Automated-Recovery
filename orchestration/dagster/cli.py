@@ -36,6 +36,13 @@ def _positive_float(value: str) -> float:
     return parsed
 
 
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be positive")
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Materialize one bounded ingestion batch")
     parser.add_argument("--dataset", required=True, type=_dataset)
@@ -45,6 +52,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_float,
         default=_positive_float(os.getenv("DAGSTER_FRESHNESS_HOURS", "24")),
     )
+    parser.add_argument(
+        "--validation-rule",
+        action="append",
+        required=True,
+        dest="validation_rules",
+        help="Required persisted blocking rule; repeat for each rule.",
+    )
+    parser.add_argument("--validation-attempt", type=_positive_int, default=1)
     return parser
 
 
@@ -58,6 +73,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "dataset": args.dataset,
                         "batch_id": args.batch_id,
                         "freshness_hours": args.freshness_hours,
+                        "validation_rules": args.validation_rules,
+                        "validation_attempt": args.validation_attempt,
                     }
                 }
             }

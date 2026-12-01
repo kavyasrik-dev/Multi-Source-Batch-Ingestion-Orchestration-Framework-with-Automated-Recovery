@@ -37,6 +37,10 @@ class ValidationConflict(ValueError):
     """A validation rule attempt was already registered with different content."""
 
 
+class PublicationConflict(ValueError):
+    """A batch is not validated, reconciled, or consistent with an earlier publication."""
+
+
 class MetadataRepository:
     """Use a dedicated connection, preferably autocommit=True.
 
@@ -166,6 +170,158 @@ class MetadataRepository:
             if row is None:
                 raise StateConflict(str(record_id))
             return row
+
+    @staticmethod
+    def _require_passing_validations(
+        cur: psycopg.Cursor,
+        batch_id: UUID,
+        required_rules: tuple[str, ...],
+        validation_attempt: int,
+    ) -> None:
+        if not required_rules or len(set(required_rules)) != len(required_rules):
+            raise ValueError("required validation rules must be non-empty and unique")
+        cur.execute(
+            """SELECT rule_name, status FROM validation_result
+            WHERE batch_id = %s AND attempt = %s""",
+            (batch_id, validation_attempt),
+        )
+        outcomes = {row["rule_name"]: row["status"] for row in cur.fetchall()}
+        missing = sorted(set(required_rules) - set(outcomes))
+        failed = sorted(name for name, status in outcomes.items() if status == "failed")
+        if missing or failed:
+            details = []
+            if missing:
+                details.append(f"missing validations: {', '.join(missing)}")
+            if failed:
+                details.append(f"blocking validations failed: {', '.join(failed)}")
+            raise PublicationConflict("; ".join(details))
+
+    def assert_publishable(
+        self,
+        batch_id: UUID,
+        *,
+        required_rules: tuple[str, ...],
+        validation_attempt: int = 1,
+    ) -> dict:
+        """Fail before object writes unless the batch and required validation evidence are ready."""
+        with self._cursor() as cur:
+            cur.execute("SELECT * FROM batch_manifest WHERE id = %s", (batch_id,))
+            batch = cur.fetchone()
+            if batch is None:
+                raise KeyError(batch_id)
+            if batch["status"] not in {"registered", "staged", "curated"}:
+                raise PublicationConflict(f"batch status is {batch['status']}")
+            self._require_passing_validations(cur, batch_id, required_rules, validation_attempt)
+            return batch
+
+    def commit_publication(
+        self,
+        batch_id: UUID,
+        *,
+        manifest_uri: str,
+        manifest_checksum_sha256: str,
+        published_record_count: int,
+        required_rules: tuple[str, ...],
+        validation_attempt: int = 1,
+        source_checkpoint: dict[str, Any] | None = None,
+    ) -> dict:
+        """Atomically mark curated, save publish progress, and optionally advance source state."""
+        if published_record_count < 0 or not manifest_uri.strip():
+            raise ValueError("published count must be nonnegative and manifest URI is required")
+        with self._cursor() as cur:
+            cur.execute("SELECT * FROM batch_manifest WHERE id = %s FOR UPDATE", (batch_id,))
+            batch = cur.fetchone()
+            if batch is None:
+                raise KeyError(batch_id)
+            expected = {
+                "curated_manifest_uri": manifest_uri,
+                "curated_manifest_checksum_sha256": manifest_checksum_sha256,
+                "published_record_count": published_record_count,
+            }
+            if batch["status"] == "curated":
+                if all(batch[key] == value for key, value in expected.items()):
+                    return batch
+                raise PublicationConflict("curated batch differs from requested publication")
+            if batch["status"] not in {"registered", "staged"}:
+                raise PublicationConflict(f"batch status is {batch['status']}")
+            self._require_passing_validations(cur, batch_id, required_rules, validation_attempt)
+            if batch["status"] == "registered":
+                cur.execute(
+                    "UPDATE batch_manifest SET status = 'staged' WHERE id = %s", (batch_id,)
+                )
+            checkpoint_payload = {
+                "manifest_uri": manifest_uri,
+                "manifest_checksum_sha256": manifest_checksum_sha256,
+            }
+            cur.execute(
+                """INSERT INTO checkpoint(id, batch_id, step, position, payload)
+                VALUES (%s, %s, 'publish', %s, %s)
+                ON CONFLICT (batch_id, step) DO UPDATE
+                SET position = EXCLUDED.position, payload = EXCLUDED.payload
+                WHERE checkpoint.position < EXCLUDED.position
+                   OR (checkpoint.position = EXCLUDED.position
+                       AND checkpoint.payload = EXCLUDED.payload)
+                RETURNING *""",
+                (uuid4(), batch_id, published_record_count, Jsonb(checkpoint_payload)),
+            )
+            if cur.fetchone() is None:
+                raise PublicationConflict("publish checkpoint conflicts with stored progress")
+            if source_checkpoint is not None:
+                self._advance_source_checkpoint(cur, source_checkpoint, manifest_uri)
+            cur.execute(
+                """UPDATE batch_manifest
+                SET status = 'curated', curated_manifest_uri = %s,
+                    curated_manifest_checksum_sha256 = %s,
+                    published_record_count = %s, published_at = clock_timestamp()
+                WHERE id = %s RETURNING *""",
+                (
+                    manifest_uri,
+                    manifest_checksum_sha256,
+                    published_record_count,
+                    batch_id,
+                ),
+            )
+            return cur.fetchone()
+
+    @staticmethod
+    def _advance_source_checkpoint(
+        cur: psycopg.Cursor, checkpoint: dict[str, Any], publication_uri: str
+    ) -> None:
+        required = {"source_id", "expected_version", "watermark", "tie_breaker"}
+        if set(checkpoint) != required:
+            raise ValueError("source checkpoint fields are incomplete")
+        watermark = checkpoint["watermark"]
+        if not isinstance(watermark, datetime) or watermark.tzinfo is None:
+            raise ValueError("source checkpoint watermark must be timezone-aware")
+        cur.execute(
+            "SELECT * FROM source_watermark WHERE source_id = %s FOR UPDATE",
+            (checkpoint["source_id"],),
+        )
+        current = cur.fetchone()
+        if current is None or current["version"] != checkpoint["expected_version"]:
+            raise PublicationConflict("source checkpoint changed or is missing")
+        candidate = (watermark, checkpoint["tie_breaker"])
+        if current["watermark"] is not None and candidate <= (
+            current["watermark"],
+            current["tie_breaker"],
+        ):
+            raise PublicationConflict("source checkpoint would not advance")
+        cur.execute(
+            """UPDATE source_watermark
+            SET watermark = %s, tie_breaker = %s, version = version + 1,
+                publication_uri = %s
+            WHERE source_id = %s AND version = %s
+            RETURNING source_id""",
+            (
+                watermark,
+                Jsonb(checkpoint["tie_breaker"]),
+                publication_uri,
+                checkpoint["source_id"],
+                checkpoint["expected_version"],
+            ),
+        )
+        if cur.fetchone() is None:
+            raise PublicationConflict("source checkpoint changed or would not advance")
 
     def save_checkpoint(
         self, batch_id: UUID, step: str, position: int, payload: dict[str, Any] | None = None

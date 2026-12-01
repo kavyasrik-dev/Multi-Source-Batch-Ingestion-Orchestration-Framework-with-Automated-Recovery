@@ -24,12 +24,15 @@ py -3.12 -m venv .venv-dagster
 
 Provide the same `METADATA_DATABASE_URL`, optional `METADATA_SCHEMA`, `MINIO_ENDPOINT`,
 `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, and `MINIO_SECURE` values used by the application. Secrets
-remain in the untracked `.env`; run config contains only dataset, batch ID and freshness threshold.
+remain in the untracked `.env`; run config contains only dataset, batch ID, validation rule names,
+validation attempt and freshness threshold.
 
 ```powershell
 .venv-dagster\Scripts\python.exe -m orchestration.dagster.cli `
   --dataset orders `
-  --batch-id 12345678-1234-5678-9234-567812345678
+  --batch-id 12345678-1234-5678-9234-567812345678 `
+  --validation-rule schema `
+  --validation-rule required_fields
 ```
 
 The process exits zero only when materialization and all blocking checks succeed.

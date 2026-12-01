@@ -7,7 +7,15 @@ from orchestration.dagster.jobs import batch_asset_job
 from orchestration.dagster.resources import dagster_metadata_store, dagster_object_store
 
 
-@resource(config_schema={"dataset": str, "batch_id": str, "freshness_hours": float})
+@resource(
+    config_schema={
+        "dataset": str,
+        "batch_id": str,
+        "freshness_hours": float,
+        "validation_rules": [str],
+        "validation_attempt": int,
+    }
+)
 def batch_selection(context):
     """Safe non-secret run selection supplied by Airflow or the CLI."""
     return dict(context.resource_config)

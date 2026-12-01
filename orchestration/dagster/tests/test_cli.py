@@ -7,17 +7,27 @@ from orchestration.dagster.definitions import defs
 
 
 def test_cli_accepts_one_dataset_and_canonical_batch_id() -> None:
-    args = build_parser().parse_args([
-        "--dataset", "orders", "--batch-id", "12345678-1234-5678-9234-567812345678",
-    ])
+    args = build_parser().parse_args(
+        [
+            "--dataset",
+            "orders",
+            "--batch-id",
+            "12345678-1234-5678-9234-567812345678",
+            "--validation-rule",
+            "schema",
+        ]
+    )
     assert args.dataset == "orders"
     assert args.freshness_hours == 24.0
 
 
-@pytest.mark.parametrize("arguments", [
-    ["--dataset", "Orders!", "--batch-id", "12345678-1234-5678-9234-567812345678"],
-    ["--dataset", "orders", "--batch-id", "not-a-uuid"],
-])
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--dataset", "Orders!", "--batch-id", "12345678-1234-5678-9234-567812345678"],
+        ["--dataset", "orders", "--batch-id", "not-a-uuid"],
+    ],
+)
 def test_cli_rejects_invalid_identifiers(arguments: list[str]) -> None:
     with pytest.raises(SystemExit):
         build_parser().parse_args(arguments)

@@ -1,7 +1,8 @@
 # Multi-Source Batch Ingestion Framework
 
-Day 13 adds an isolated Dagster asset graph and blocking asset checks alongside normalization,
-data-quality gates and the PostgreSQL, HTTP/JSON and CSV adapters.
+Day 14 adds reconciled, manifest-last curated publication with checksum verification,
+compensation and transaction-safe checkpoint advancement alongside the Dagster asset graph,
+data-quality gates and source adapters.
 Airflow scheduling and additional source connectors are not implemented.
 No CI/CD is configured. See [local infrastructure](docs/design/local-infrastructure.md)
 for setup, service endpoints and the outstanding live Docker verification.
@@ -25,6 +26,8 @@ See [data quality](docs/design/data-quality.md) for reusable rules, warning/bloc
 thresholds, PostgreSQL summaries, rejected evidence and publication gating.
 See [Dagster batch assets](docs/design/dagster-assets.md) for the isolated runtime,
 asset graph, blocking checks, shared resources and bounded Airflow-facing CLI.
+See [safe publication](docs/design/safe-publication.md) for count reconciliation,
+temporary outputs, final manifests, compensation and atomic metadata transitions.
 
 ## Prerequisites and setup
 
@@ -112,6 +115,7 @@ come from the ignored root `.env`; override `ENV_FILE` or `COMPOSE_FILE` as need
 | `app/transformation` | Record transformations |
 | `app/validation` | Data and schema validation |
 | `app/recovery` | Retry and checkpoint behavior |
+| `app/publication` | Reconciled manifest-last curated publication |
 | `app/common` | Small shared utilities |
 | `orchestration/airflow/dags` | Future Airflow DAGs |
 | `orchestration/dagster/{assets,jobs,resources}` | Isolated Dagster batch graph |

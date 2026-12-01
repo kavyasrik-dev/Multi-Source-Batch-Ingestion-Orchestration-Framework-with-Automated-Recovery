@@ -70,14 +70,20 @@ def normalized_dataset(
     return artifact
 
 
-@asset(required_resource_keys={"object_store"})
+@asset(required_resource_keys={"batch_selection", "metadata_store", "object_store"})
 def curated_dataset(
     context: AssetExecutionContext, normalized_dataset: BatchArtifact
 ) -> BatchArtifact:
     """Idempotently promote validated staging Parquet into the curated zone."""
-    context.resources.object_store.promote(normalized_dataset.object_keys)
-    keys = normalized_dataset.object_keys
-    row_count = context.resources.object_store.parquet_row_count("curated", keys)
+    selection = context.resources.batch_selection
+    result = context.resources.object_store.publish(
+        context.resources.metadata_store,
+        normalized_dataset,
+        required_rules=tuple(selection["validation_rules"]),
+        validation_attempt=selection["validation_attempt"],
+    )
+    keys = tuple(item.key for item in result.curated_objects)
+    row_count = result.published_row_count
     artifact = BatchArtifact(
         normalized_dataset.batch,
         "curated",

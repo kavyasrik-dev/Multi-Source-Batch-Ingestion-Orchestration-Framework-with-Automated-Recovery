@@ -181,6 +181,11 @@ class MinioObjectStore:
 
         return self._call(collect, bucket=bucket, key=prefix)
 
+    def delete(self, bucket: str, key: str) -> None:
+        """Remove one exact object, primarily for temporary-output cleanup and compensation."""
+        _validate_location(bucket, key)
+        self._call(lambda: self.client.remove_object(bucket, key), bucket=bucket, key=key)
+
     def upload_if_absent(
         self, bucket: str, key: str, data: bytes, *, content_type: str
     ) -> StoredObject:

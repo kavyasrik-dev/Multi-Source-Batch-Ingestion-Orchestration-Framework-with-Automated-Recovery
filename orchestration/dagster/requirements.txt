@@ -1,2 +1,4 @@
 # Dagster is isolated from the root application and future Airflow constraints.
 dagster==1.13.31
+# Keep Dagster's event-log backend on the tested 2.0 line.
+sqlalchemy==2.0.44

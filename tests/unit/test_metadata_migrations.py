@@ -19,6 +19,8 @@ def test_migration_assets_are_packaged_as_paired_versions():
         "0004_source_watermark.down.sql",
         "0005_validation_warning.up.sql",
         "0005_validation_warning.down.sql",
+        "0006_safe_publication.up.sql",
+        "0006_safe_publication.down.sql",
     }
 
 

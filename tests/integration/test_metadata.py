@@ -3,7 +3,7 @@
 import os
 import shutil
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import UTC, date, datetime
 from threading import Barrier
 from uuid import uuid4
 
@@ -23,6 +23,7 @@ from app.common.metadata.repository import (
     DuplicateBatch,
     ManifestConflict,
     MetadataRepository,
+    PublicationConflict,
     StaleCheckpoint,
     StateConflict,
     ValidationConflict,
@@ -59,30 +60,30 @@ def seed(repo):
 
 def test_migrations_reapply_and_rollback(database):
     conn, schema, _ = database
-    assert migrate(conn, schema) == 5
+    assert migrate(conn, schema) == 6
     with pytest.raises(ValueError, match="Downgrade"):
         migrate(conn, schema, target=0)
     assert migrate(conn, schema, target=0, allow_downgrade=True) == 0
     assert (
         conn.execute("SELECT to_regclass(%s)", (schema + ".source_config",)).fetchone()[0] is None
     )
-    assert migrate(conn, schema) == 5
+    assert migrate(conn, schema) == 6
 
 
 def test_failed_migration_rolls_back_all_pending_ddl(database, tmp_path):
     conn, schema, _ = database
     for path in MIGRATIONS.glob("*.sql"):
         shutil.copy(path, tmp_path)
-    (tmp_path / "0006_broken.up.sql").write_text(
+    (tmp_path / "0007_broken.up.sql").write_text(
         "CREATE TABLE must_rollback(id integer); SELECT 1 / 0;", encoding="utf-8"
     )
-    (tmp_path / "0006_broken.down.sql").write_text("DROP TABLE must_rollback;", encoding="utf-8")
+    (tmp_path / "0007_broken.down.sql").write_text("DROP TABLE must_rollback;", encoding="utf-8")
     with pytest.raises(DivisionByZero):
         migrate(conn, schema, directory=tmp_path)
     assert (
         conn.execute("SELECT to_regclass(%s)", (schema + ".must_rollback",)).fetchone()[0] is None
     )
-    assert migrate(conn, schema) == 5
+    assert migrate(conn, schema) == 6
 
 
 def test_migration_checksum_tampering_is_rejected(database, tmp_path):
@@ -142,6 +143,47 @@ def test_all_metadata_records_and_state_transitions(repo):
         repo.transition("ingestion_run", run["id"], "succeeded", "running")
     with pytest.raises(CheckViolation):
         repo.transition("batch_manifest", batch["id"], "curated", "staged")
+
+
+def test_publication_commit_is_atomic_idempotent_and_advances_source_checkpoint(repo):
+    source, _run, batch = seed(repo)
+    for rule in ("schema", "required_fields"):
+        repo.register_validation_summary(batch["id"], rule, "passed", 3, 0)
+    state = repo.load_source_watermark(source["id"])
+    checkpoint = {
+        "source_id": source["id"],
+        "expected_version": state["version"],
+        "watermark": datetime(2026, 12, 1, tzinfo=UTC),
+        "tie_breaker": 3,
+    }
+    values = {
+        "manifest_uri": "s3://curated/example/curated-manifest.v1.json",
+        "manifest_checksum_sha256": "a" * 64,
+        "published_record_count": 3,
+        "required_rules": ("schema", "required_fields"),
+        "source_checkpoint": checkpoint,
+    }
+    published = repo.commit_publication(batch["id"], **values)
+    repeated = repo.commit_publication(batch["id"], **values)
+
+    assert published["status"] == repeated["status"] == "curated"
+    assert published["published_record_count"] == 3
+    advanced = repo.load_source_watermark(source["id"])
+    assert advanced["version"] == 1
+    assert advanced["publication_uri"] == values["manifest_uri"]
+
+    _run2, batch2 = repo.create_run(source["id"], "daily-2026-12-02", "s3://raw/example-2.json")
+    for rule in ("schema", "required_fields"):
+        repo.register_validation_summary(batch2["id"], rule, "passed", 1, 0)
+    conflicting = dict(values)
+    conflicting["manifest_uri"] = "s3://curated/example-2/curated-manifest.v1.json"
+    conflicting["source_checkpoint"] = {
+        **checkpoint,
+        "watermark": datetime(2026, 12, 2, tzinfo=UTC),
+    }
+    with pytest.raises(PublicationConflict, match="source checkpoint"):
+        repo.commit_publication(batch2["id"], **conflicting)
+    assert repo.get("batch_manifest", batch2["id"])["status"] == "registered"
 
 
 def test_validation_summary_warning_is_idempotent_and_conflict_safe(repo):

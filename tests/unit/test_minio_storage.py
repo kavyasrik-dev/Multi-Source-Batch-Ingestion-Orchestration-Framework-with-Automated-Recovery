@@ -68,6 +68,10 @@ class FakeMinio:
             if object_bucket == bucket and key.startswith(prefix)
         ]
 
+    def remove_object(self, bucket, key):
+        self.objects.pop((bucket, key), None)
+        self.metadata.pop((bucket, key), None)
+
 
 @pytest.fixture
 def storage():
@@ -99,6 +103,14 @@ def test_missing_object_has_clear_semantics(storage):
     assert not store.exists("raw", "missing/file")
     with pytest.raises(ObjectNotFound, match="s3://raw/missing/file"):
         store.download("raw", "missing/file")
+
+
+def test_delete_is_exact_and_idempotent(storage):
+    sdk, store = storage
+    store.upload("curated", "temporary/file", b"content")
+    store.delete("curated", "temporary/file")
+    store.delete("curated", "temporary/file")
+    assert ("curated", "temporary/file") not in sdk.objects
 
 
 def test_checksum_mismatch_is_detected(storage):
