@@ -1,0 +1,4 @@
+# Airflow runtime only. Dagster remains in orchestration/dagster/requirements.txt.
+apache-airflow-providers-docker==4.6.1
+# Airflow 3.4 requires >=2.0.50; keep it distinct from Dagster's 2.0.44 environment.
+sqlalchemy==2.0.50

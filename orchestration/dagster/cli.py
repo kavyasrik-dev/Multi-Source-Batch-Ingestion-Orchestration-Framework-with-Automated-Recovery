@@ -11,6 +11,16 @@ from orchestration.dagster.definitions import defs
 _DATASET = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
 
 
+def _configured_validation_rules() -> list[str]:
+    values = [value.strip() for value in os.getenv("DAGSTER_VALIDATION_RULES", "").split(",")]
+    rules = [value for value in values if value]
+    if not rules:
+        raise argparse.ArgumentTypeError(
+            "provide --validation-rule or set DAGSTER_VALIDATION_RULES"
+        )
+    return rules
+
+
 def _dataset(value: str) -> str:
     if not _DATASET.fullmatch(value):
         raise argparse.ArgumentTypeError("must match [a-z][a-z0-9_-]{0,62}")
@@ -55,7 +65,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--validation-rule",
         action="append",
-        required=True,
         dest="validation_rules",
         help="Required persisted blocking rule; repeat for each rule.",
     )
@@ -65,6 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    validation_rules = args.validation_rules or _configured_validation_rules()
     result = defs.resolve_job_def("batch_asset_job").execute_in_process(
         run_config={
             "resources": {
@@ -73,7 +83,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "dataset": args.dataset,
                         "batch_id": args.batch_id,
                         "freshness_hours": args.freshness_hours,
-                        "validation_rules": args.validation_rules,
+                        "validation_rules": validation_rules,
                         "validation_attempt": args.validation_attempt,
                     }
                 }

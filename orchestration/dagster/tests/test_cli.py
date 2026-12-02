@@ -2,7 +2,7 @@
 
 import pytest
 
-from orchestration.dagster.cli import build_parser
+from orchestration.dagster.cli import _configured_validation_rules, build_parser
 from orchestration.dagster.definitions import defs
 
 
@@ -36,3 +36,8 @@ def test_cli_rejects_invalid_identifiers(arguments: list[str]) -> None:
 def test_definitions_do_not_create_an_independent_schedule() -> None:
     assert not defs.schedules
     assert not defs.sensors
+
+
+def test_validation_rules_can_come_from_the_isolated_container_environment(monkeypatch) -> None:
+    monkeypatch.setenv("DAGSTER_VALIDATION_RULES", "schema, required_fields")
+    assert _configured_validation_rules() == ["schema", "required_fields"]

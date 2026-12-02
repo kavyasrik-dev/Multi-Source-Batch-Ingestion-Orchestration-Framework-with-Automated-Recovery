@@ -1,8 +1,8 @@
 # Multi-Source Batch Ingestion Framework
 
-Day 14 adds reconciled, manifest-last curated publication with checksum verification,
-compensation and transaction-safe checkpoint advancement alongside the Dagster asset graph,
-data-quality gates and source adapters.
+Day 15 adds an isolated Airflow 3 local runtime with API, scheduler and DAG-processor health,
+durable logs, smoke verification and a bounded container handoff to Dagster. It builds on the
+reconciled curated publication, Dagster asset graph, data-quality gates and source adapters.
 Airflow scheduling and additional source connectors are not implemented.
 No CI/CD is configured. See [local infrastructure](docs/design/local-infrastructure.md)
 for setup, service endpoints and the outstanding live Docker verification.
@@ -28,6 +28,8 @@ See [Dagster batch assets](docs/design/dagster-assets.md) for the isolated runti
 asset graph, blocking checks, shared resources and bounded Airflow-facing CLI.
 See [safe publication](docs/design/safe-publication.md) for count reconciliation,
 temporary outputs, final manifests, compensation and atomic metadata transitions.
+See [Airflow local runtime](docs/design/airflow-runtime.md) for isolated images, initialization,
+local login, health verification, mounted DAGs and the bounded Dagster handoff.
 
 ## Prerequisites and setup
 
@@ -117,7 +119,8 @@ come from the ignored root `.env`; override `ENV_FILE` or `COMPOSE_FILE` as need
 | `app/recovery` | Retry and checkpoint behavior |
 | `app/publication` | Reconciled manifest-last curated publication |
 | `app/common` | Small shared utilities |
-| `orchestration/airflow/dags` | Future Airflow DAGs |
+| `orchestration/airflow/dags` | Airflow smoke and bounded Dagster handoff DAGs |
+| `infrastructure/airflow` | Pinned isolated Airflow runtime image |
 | `orchestration/dagster/{assets,jobs,resources}` | Isolated Dagster batch graph |
 | `infrastructure/{docker,postgres,minio}` | Future local service definitions |
 | `monitoring/{prometheus,grafana}` | Future observability configuration |

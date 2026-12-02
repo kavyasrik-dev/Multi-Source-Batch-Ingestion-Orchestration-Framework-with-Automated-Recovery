@@ -5,8 +5,9 @@ COMPOSE_FILE ?= infrastructure/docker/compose.yaml
 ENV_FILE ?= .env
 DAGSTER_PYTHON ?= .venv-dagster/bin/python
 STACK = $(COMPOSE) --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)"
+AIRFLOW_STACK = $(STACK) --profile airflow
 
-.PHONY: help install-dev install-dagster lint format test-unit test-dagster test-metadata test-storage metadata-migrate compose-check compose-up compose-down compose-logs compose-verify
+.PHONY: help install-dev install-dagster lint format test-unit test-dagster test-metadata test-storage metadata-migrate compose-check compose-up compose-down compose-logs compose-verify airflow-check airflow-build airflow-init airflow-up airflow-stop airflow-logs airflow-verify
 
 help:
 	@echo "install-dev: install editable project and pinned development tools"
@@ -16,6 +17,8 @@ help:
 	@echo "install-dagster / test-dagster: isolated Dagster environment lifecycle"
 	@echo "compose-up / compose-down / compose-logs: local infrastructure lifecycle"
 	@echo "compose-verify: verify health, bucket initialization and restart persistence"
+	@echo "airflow-init / airflow-up / airflow-stop: local Airflow lifecycle"
+	@echo "airflow-verify: check API, scheduler, DAG discovery and smoke DAG"
 
 install-dev:
 	$(PYTHON) -m pip install -e ".[dev]"
@@ -61,3 +64,24 @@ compose-logs: compose-check
 
 compose-verify:
 	$(PYTHON) scripts/verify_infrastructure.py --env-file "$(ENV_FILE)" --compose-file "$(COMPOSE_FILE)"
+
+airflow-check:
+	$(AIRFLOW_STACK) config --quiet
+
+airflow-build: airflow-check
+	$(STACK) --profile airflow --profile tools build airflow-api-server dagster-cli
+
+airflow-init: airflow-build
+	$(AIRFLOW_STACK) run --rm airflow-init
+
+airflow-up: compose-up airflow-init
+	$(AIRFLOW_STACK) up -d --wait --wait-timeout 300 airflow-api-server airflow-scheduler airflow-dag-processor
+
+airflow-stop:
+	$(AIRFLOW_STACK) stop airflow-api-server airflow-scheduler airflow-dag-processor airflow-postgres
+
+airflow-logs:
+	$(AIRFLOW_STACK) logs -f airflow-api-server airflow-scheduler airflow-dag-processor
+
+airflow-verify:
+	$(PYTHON) scripts/verify_airflow.py --env-file "$(ENV_FILE)" --compose-file "$(COMPOSE_FILE)"

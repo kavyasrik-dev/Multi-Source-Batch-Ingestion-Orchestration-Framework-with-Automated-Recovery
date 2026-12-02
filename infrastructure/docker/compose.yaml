@@ -6,6 +6,39 @@ x-health: &health
   retries: 12
   start_period: 30s
 
+x-airflow-common: &airflow-common
+  image: batch-ingestion/airflow:3.4.0
+  build:
+    context: ../airflow
+    dockerfile: Dockerfile
+  profiles: [airflow]
+  restart: unless-stopped
+  user: "${AIRFLOW_UID:-50000}:0"
+  environment: &airflow-common-env
+    AIRFLOW_HOME: /opt/airflow
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__PARALLELISM: ${AIRFLOW_PARALLELISM:-4}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?Set AIRFLOW_FERNET_KEY in .env}
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: ${AIRFLOW_ADMIN_USERNAME:-admin}:admin
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/config/simple_auth_manager_passwords.json.generated
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api-server:8080/execution/
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg://${AIRFLOW_DB_USER:?Set AIRFLOW_DB_USER in .env}:${AIRFLOW_DB_PASSWORD:?Set AIRFLOW_DB_PASSWORD in .env}@airflow-postgres:5432/${AIRFLOW_DB_NAME:?Set AIRFLOW_DB_NAME in .env}
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?Set AIRFLOW_JWT_SECRET in .env}
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    AIRFLOW__LOGGING__BASE_LOG_FOLDER: /opt/airflow/logs
+    DAGSTER_IMAGE: batch-ingestion/dagster:1.0.0
+    AIRFLOW_DAGSTER_NETWORK: batch-ingestion-local_default
+  volumes:
+    - ../../orchestration/airflow/dags:/opt/airflow/dags:ro
+    - ../../app:/opt/project/app:ro
+    - airflow-logs:/opt/airflow/logs
+    - airflow-config:/opt/airflow/config
+  depends_on:
+    airflow-postgres:
+      condition: service_healthy
+
 services:
   postgres:
     image: postgres:17.6-alpine3.22
@@ -94,8 +127,107 @@ services:
       <<: *health
       test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:3000/api/health]
 
+  airflow-postgres:
+    image: postgres:17.6-alpine3.22
+    profiles: [airflow]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${AIRFLOW_DB_NAME:?Set AIRFLOW_DB_NAME in .env}
+      POSTGRES_USER: ${AIRFLOW_DB_USER:?Set AIRFLOW_DB_USER in .env}
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:?Set AIRFLOW_DB_PASSWORD in .env}
+    volumes:
+      - airflow-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      <<: *health
+      test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+
+  airflow-init:
+    <<: *airflow-common
+    restart: "no"
+    command: [bash, -c, "airflow db migrate && airflow version"]
+
+  airflow-api-server:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "127.0.0.1:${AIRFLOW_API_PORT:-8080}:8080"
+    depends_on:
+      airflow-postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      <<: *health
+      test: [CMD, curl, --fail, http://127.0.0.1:8080/api/v2/monitor/health]
+      start_period: 60s
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    group_add:
+      - "${DOCKER_GID:-0}"
+    environment:
+      <<: *airflow-common-env
+      AIRFLOW_VAR_DAGSTER_METADATA_DATABASE_URL: postgresql://${POSTGRES_USER:?Set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      AIRFLOW_VAR_DAGSTER_METADATA_SCHEMA: ${METADATA_SCHEMA:-metadata}
+      AIRFLOW_VAR_DAGSTER_MINIO_ENDPOINT: minio:9000
+      AIRFLOW_VAR_DAGSTER_MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?Set MINIO_ACCESS_KEY in .env}
+      AIRFLOW_VAR_DAGSTER_MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?Set MINIO_SECRET_KEY in .env}
+      AIRFLOW_VAR_DAGSTER_MINIO_SECURE: "false"
+      AIRFLOW_VAR_DAGSTER_VALIDATION_RULES: ${DAGSTER_VALIDATION_RULES:-batch_non_empty,schema,required_fields}
+    volumes:
+      - ../../orchestration/airflow/dags:/opt/airflow/dags:ro
+      - ../../app:/opt/project/app:ro
+      - airflow-logs:/opt/airflow/logs
+      - airflow-config:/opt/airflow/config
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      airflow-postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+      airflow-api-server:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: [CMD-SHELL, 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      start_period: 60s
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    depends_on:
+      airflow-postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+      airflow-api-server:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: [CMD-SHELL, 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      start_period: 60s
+
+  dagster-cli:
+    image: batch-ingestion/dagster:1.0.0
+    build:
+      context: ../..
+      dockerfile: orchestration/dagster/Dockerfile
+    profiles: [tools]
+    environment:
+      METADATA_DATABASE_URL: postgresql://${POSTGRES_USER:?Set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      METADATA_SCHEMA: ${METADATA_SCHEMA:-metadata}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?Set MINIO_ACCESS_KEY in .env}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?Set MINIO_SECRET_KEY in .env}
+      MINIO_SECURE: "false"
+      DAGSTER_VALIDATION_RULES: ${DAGSTER_VALIDATION_RULES:-batch_non_empty,schema,required_fields}
+
 volumes:
   postgres-data:
   minio-data:
   prometheus-data:
   grafana-data:
+  airflow-postgres-data:
+  airflow-logs:
+  airflow-config:
