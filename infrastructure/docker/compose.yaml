@@ -16,6 +16,7 @@ x-airflow-common: &airflow-common
   user: "${AIRFLOW_UID:-50000}:0"
   environment: &airflow-common-env
     AIRFLOW_HOME: /opt/airflow
+    PYTHONPATH: /opt/project
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__CORE__LOAD_EXAMPLES: "false"
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
@@ -144,7 +145,15 @@ services:
   airflow-init:
     <<: *airflow-common
     restart: "no"
-    command: [bash, -c, "airflow db migrate && airflow version"]
+    command:
+      - bash
+      - -c
+      - >-
+        airflow db migrate &&
+        airflow pools set ingestion_io 2 'Bounded source and object-store I/O' &&
+        airflow pools set metadata_db 2 'PostgreSQL metadata operations' &&
+        airflow pools set dagster_checks 1 'Isolated Dagster checks' &&
+        airflow version
 
   airflow-api-server:
     <<: *airflow-common
@@ -175,6 +184,16 @@ services:
       AIRFLOW_VAR_DAGSTER_MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?Set MINIO_SECRET_KEY in .env}
       AIRFLOW_VAR_DAGSTER_MINIO_SECURE: "false"
       AIRFLOW_VAR_DAGSTER_VALIDATION_RULES: ${DAGSTER_VALIDATION_RULES:-batch_non_empty,schema,required_fields}
+      METADATA_DATABASE_URL: postgresql://${POSTGRES_USER:?Set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      METADATA_SCHEMA: ${METADATA_SCHEMA:-metadata}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?Set MINIO_ACCESS_KEY in .env}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?Set MINIO_SECRET_KEY in .env}
+      MINIO_SECURE: "false"
+      POSTGRES_SOURCE_DATABASE_URL: ${POSTGRES_SOURCE_DATABASE_URL:-}
+      SOURCE_REGISTRY_CONFIG: ${SOURCE_REGISTRY_CONFIG:-{}}
+      ORDER_MAPPINGS: ${ORDER_MAPPINGS:-{}}
+      DAGSTER_VALIDATION_RULES: ${DAGSTER_VALIDATION_RULES:-batch_non_empty,schema,required_fields}
     volumes:
       - ../../orchestration/airflow/dags:/opt/airflow/dags:ro
       - ../../app:/opt/project/app:ro

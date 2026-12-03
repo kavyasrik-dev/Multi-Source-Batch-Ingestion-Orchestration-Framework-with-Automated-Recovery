@@ -2,3 +2,8 @@
 apache-airflow-providers-docker==4.6.1
 # Airflow 3.4 requires >=2.0.50; keep it distinct from Dagster's 2.0.44 environment.
 sqlalchemy==2.0.50
+# Application runtime dependencies; Dagster remains excluded from this image.
+minio==7.2.18
+psycopg[binary]==3.2.10
+pyarrow==26.0.1
+requests==2.32.5

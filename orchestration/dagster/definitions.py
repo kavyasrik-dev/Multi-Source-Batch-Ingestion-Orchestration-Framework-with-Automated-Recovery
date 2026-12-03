@@ -3,7 +3,7 @@
 from dagster import Definitions, resource
 
 from orchestration.dagster.assets import ASSET_CHECKS, ASSETS
-from orchestration.dagster.jobs import batch_asset_job
+from orchestration.dagster.jobs import batch_asset_job, batch_check_job
 from orchestration.dagster.resources import dagster_metadata_store, dagster_object_store
 
 
@@ -24,7 +24,7 @@ def batch_selection(context):
 defs = Definitions(
     assets=ASSETS,
     asset_checks=ASSET_CHECKS,
-    jobs=[batch_asset_job],
+    jobs=[batch_asset_job, batch_check_job],
     resources={
         "batch_selection": batch_selection,
         "metadata_store": dagster_metadata_store,

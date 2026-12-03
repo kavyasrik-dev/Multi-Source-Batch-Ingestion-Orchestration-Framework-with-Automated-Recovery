@@ -69,13 +69,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Required persisted blocking rule; repeat for each rule.",
     )
     parser.add_argument("--validation-attempt", type=_positive_int, default=1)
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Run landed/normalized asset checks without publishing curated output.",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     validation_rules = args.validation_rules or _configured_validation_rules()
-    result = defs.resolve_job_def("batch_asset_job").execute_in_process(
+    job_name = "batch_check_job" if args.check_only else "batch_asset_job"
+    result = defs.resolve_job_def(job_name).execute_in_process(
         run_config={
             "resources": {
                 "batch_selection": {

@@ -21,6 +21,19 @@ def test_cli_accepts_one_dataset_and_canonical_batch_id() -> None:
     assert args.freshness_hours == 24.0
 
 
+def test_cli_accepts_check_only_mode() -> None:
+    args = build_parser().parse_args(
+        [
+            "--dataset",
+            "orders",
+            "--batch-id",
+            "12345678-1234-5678-9234-567812345678",
+            "--check-only",
+        ]
+    )
+    assert args.check_only is True
+
+
 @pytest.mark.parametrize(
     "arguments",
     [

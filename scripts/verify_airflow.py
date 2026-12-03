@@ -84,7 +84,7 @@ def main() -> int:
         "json",
     )
     dags = {item["dag_id"] for item in json.loads(dags_output)}
-    required = {"runtime_smoke", "dagster_bounded_batch"}
+    required = {"runtime_smoke", "dagster_bounded_batch", "main_batch_ingestion"}
     if not required <= dags:
         raise RuntimeError(f"missing DAGs: {', '.join(sorted(required - dags))}")
 

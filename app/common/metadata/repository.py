@@ -155,6 +155,18 @@ class MetadataRepository:
                 raise DuplicateBatch(logical_batch_key) from exc
             raise
 
+    def get_registered_batch(self, source_id: UUID, logical_batch_key: str) -> dict | None:
+        """Resolve an existing logical batch and its run for idempotent orchestration retries."""
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT batch.*, run.status AS run_status
+                FROM batch_manifest AS batch
+                JOIN ingestion_run AS run ON run.id = batch.run_id
+                WHERE batch.source_id = %s AND batch.logical_batch_key = %s""",
+                (source_id, logical_batch_key),
+            )
+            return cur.fetchone()
+
     def transition(self, table: str, record_id: UUID, expected: str, new: str) -> dict:
         """Compare-and-set status; database triggers enforce legal transition edges."""
         if table not in {"ingestion_run", "batch_manifest", "recovery_event"}:
@@ -466,6 +478,32 @@ class MetadataRepository:
                 ),
             )
             return cur.fetchone()
+
+    def bind_landed_object(
+        self, batch_id: UUID, *, expected_object_uri: str, landed_object_uri: str
+    ) -> dict:
+        """Replace the discovery locator once with its immutable raw-zone object reference."""
+        if not expected_object_uri.strip() or not landed_object_uri.startswith("s3://raw/"):
+            raise ValueError("discovery and raw-zone object URIs are required")
+        with self._cursor() as cur:
+            cur.execute(
+                """UPDATE batch_manifest
+                SET object_uri = %s
+                WHERE id = %s
+                  AND status = 'registered'
+                  AND manifest_uri IS NULL
+                  AND object_uri = %s
+                RETURNING *""",
+                (landed_object_uri, batch_id, expected_object_uri),
+            )
+            row = cur.fetchone()
+            if row is not None:
+                return row
+            cur.execute("SELECT * FROM batch_manifest WHERE id = %s", (batch_id,))
+            row = cur.fetchone()
+            if row is not None and row["object_uri"] == landed_object_uri:
+                return row
+            raise ManifestConflict(str(batch_id))
 
     def add_validation(
         self,
