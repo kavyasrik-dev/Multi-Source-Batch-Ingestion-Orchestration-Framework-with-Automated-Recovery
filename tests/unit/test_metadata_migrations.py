@@ -21,6 +21,8 @@ def test_migration_assets_are_packaged_as_paired_versions():
         "0005_validation_warning.down.sql",
         "0006_safe_publication.up.sql",
         "0006_safe_publication.down.sql",
+        "0007_task_attempts.up.sql",
+        "0007_task_attempts.down.sql",
     }
 
 
@@ -29,6 +31,14 @@ def test_invalid_target_does_not_open_transaction():
     with pytest.raises(ValueError, match="Unknown target"):
         migrate(conn, target=99)
     conn.transaction.assert_not_called()
+
+
+def test_task_attempt_migration_persists_category_and_unique_try_identity():
+    sql = (MIGRATIONS / "0007_task_attempts.up.sql").read_text(encoding="utf-8")
+    assert "CREATE TABLE task_attempt" in sql
+    assert "error_category" in sql
+    assert "'transient', 'permanent', 'data_quality'" in sql
+    assert "UNIQUE (dag_id, dag_run_id, task_id, try_number)" in sql
 
 
 def test_missing_migration_version_does_not_open_transaction(tmp_path):

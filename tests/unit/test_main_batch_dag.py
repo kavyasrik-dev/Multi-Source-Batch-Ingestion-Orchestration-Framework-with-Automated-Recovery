@@ -35,9 +35,13 @@ def test_main_dag_is_bounded_scheduled_and_uses_only_small_xcom_references():
     assert "max_active_runs=1" in source
     assert "max_active_tasks=4" in source
     assert "dagrun_timeout=" in source
+    assert '"retry_exponential_backoff": True' in source
+    assert '"max_retry_delay": timedelta(minutes=15)' in source
+    assert '"on_failure_callback": terminal_failure_callback' in source
     assert 'pool="ingestion_io"' in source
     assert 'pool="metadata_db"' in source
     assert '"--check-only"' in source
+    assert "retries=0" in source
     assert "do_xcom_push=False" in source
     assert "records" not in source.split("with DAG(", 1)[1]
 

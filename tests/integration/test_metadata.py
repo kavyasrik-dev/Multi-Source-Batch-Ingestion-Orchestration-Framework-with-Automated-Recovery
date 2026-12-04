@@ -60,30 +60,30 @@ def seed(repo):
 
 def test_migrations_reapply_and_rollback(database):
     conn, schema, _ = database
-    assert migrate(conn, schema) == 6
+    assert migrate(conn, schema) == 7
     with pytest.raises(ValueError, match="Downgrade"):
         migrate(conn, schema, target=0)
     assert migrate(conn, schema, target=0, allow_downgrade=True) == 0
     assert (
         conn.execute("SELECT to_regclass(%s)", (schema + ".source_config",)).fetchone()[0] is None
     )
-    assert migrate(conn, schema) == 6
+    assert migrate(conn, schema) == 7
 
 
 def test_failed_migration_rolls_back_all_pending_ddl(database, tmp_path):
     conn, schema, _ = database
     for path in MIGRATIONS.glob("*.sql"):
         shutil.copy(path, tmp_path)
-    (tmp_path / "0007_broken.up.sql").write_text(
+    (tmp_path / "0008_broken.up.sql").write_text(
         "CREATE TABLE must_rollback(id integer); SELECT 1 / 0;", encoding="utf-8"
     )
-    (tmp_path / "0007_broken.down.sql").write_text("DROP TABLE must_rollback;", encoding="utf-8")
+    (tmp_path / "0008_broken.down.sql").write_text("DROP TABLE must_rollback;", encoding="utf-8")
     with pytest.raises(DivisionByZero):
         migrate(conn, schema, directory=tmp_path)
     assert (
         conn.execute("SELECT to_regclass(%s)", (schema + ".must_rollback",)).fetchone()[0] is None
     )
-    assert migrate(conn, schema) == 6
+    assert migrate(conn, schema) == 7
 
 
 def test_migration_checksum_tampering_is_rejected(database, tmp_path):
@@ -135,6 +135,32 @@ def test_all_metadata_records_and_state_transitions(repo):
     repo.transition("recovery_event", recovery["id"], "pending", "running")
     repo.transition("recovery_event", recovery["id"], "running", "succeeded")
     assert repo.get("recovery_event", recovery["id"])["status"] == "succeeded"
+    attempt = repo.record_task_attempt(
+        dag_id="main_batch_ingestion",
+        dag_run_id="scheduled__2026-12-04T07:00:00+00:00",
+        task_id="batch_lifecycle.extract_batch",
+        try_number=1,
+        ingestion_run_id=run["id"],
+        batch_id=batch["id"],
+        status="retrying",
+        error_category="transient",
+        error_type="PostgresConnectionError",
+        error_message="temporary outage",
+    )
+    final_attempt = repo.record_task_attempt(
+        dag_id="main_batch_ingestion",
+        dag_run_id="scheduled__2026-12-04T07:00:00+00:00",
+        task_id="batch_lifecycle.extract_batch",
+        try_number=1,
+        ingestion_run_id=run["id"],
+        batch_id=batch["id"],
+        status="failed",
+        error_category="transient",
+        error_type="PostgresConnectionError",
+        error_message="retry limit exhausted",
+    )
+    assert final_attempt["id"] == attempt["id"]
+    assert repo.get("task_attempt", attempt["id"])["status"] == "failed"
     repo.transition("batch_manifest", batch["id"], "registered", "staged")
     repo.transition("batch_manifest", batch["id"], "staged", "curated")
     done = repo.transition("ingestion_run", run["id"], "running", "succeeded")

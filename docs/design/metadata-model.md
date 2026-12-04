@@ -20,6 +20,7 @@ configuration and diagnostic details, never passwords or tokens.
 | `checkpoint` | batch FK; unique `(batch_id, step)` | Resume position and cursor payload |
 | `validation_result` | batch FK; unique `(batch_id, rule_name, attempt)` | Append-only rule outcome and checked/failed counts |
 | `recovery_event` | composite batch/run FK; unique `(batch_id, attempt)` | Recovery action, state and diagnostic details |
+| `task_attempt` | unique `(dag_id, dag_run_id, task_id, try_number)` | Airflow try outcome and failure category, optionally linked to ingestion run/batch |
 | `source_watermark` | source PK/FK; optimistic-lock version | Published incremental position and durable output reference |
 
 Foreign keys restrict deletes, preserving history. The repository only exposes

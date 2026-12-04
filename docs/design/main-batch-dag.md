@@ -4,6 +4,7 @@
 deterministically ordered batch from the enabled-source registry. An optional manual `source`
 parameter narrows discovery to an exact source name. The DAG allows one active run and four active
 tasks, has a two-hour run deadline, and applies bounded retries and per-task execution timeouts.
+Only failures classified as transient are retried; permanent and data-quality failures are terminal.
 
 The `batch_lifecycle` task group executes discovery, atomic run registration, extraction, immutable
 raw landing and manifest registration, canonical transformation, PostgreSQL-backed validation,
@@ -37,3 +38,5 @@ present, unpause `main_batch_ingestion`, and trigger it with `dataset=orders`. A
    `accepted = published_record_count`.
 
 The runtime deliberately fails finalization if any count or persisted state does not reconcile.
+Task-try evidence and terminal run behavior are defined in
+[failure classification and retry policy](failure-policy.md).

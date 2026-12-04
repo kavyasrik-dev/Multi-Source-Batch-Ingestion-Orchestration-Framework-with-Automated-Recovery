@@ -57,6 +57,7 @@ class MetadataRepository:
             "checkpoint",
             "validation_result",
             "recovery_event",
+            "task_attempt",
         }
     )
 
@@ -607,6 +608,52 @@ class MetadataRepository:
                     attempt,
                     action,
                     Jsonb(details if details is not None else {}),
+                ),
+            )
+            return cur.fetchone()
+
+    def record_task_attempt(
+        self,
+        *,
+        dag_id: str,
+        dag_run_id: str,
+        task_id: str,
+        try_number: int,
+        status: str,
+        ingestion_run_id: UUID | None = None,
+        batch_id: UUID | None = None,
+        error_category: str | None = None,
+        error_type: str | None = None,
+        error_message: str | None = None,
+    ) -> dict:
+        """Persist one Airflow try and idempotently update its terminal observation."""
+        with self._cursor() as cur:
+            cur.execute(
+                """INSERT INTO task_attempt
+                (id, dag_id, dag_run_id, task_id, try_number, ingestion_run_id, batch_id,
+                 status, error_category, error_type, error_message)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (dag_id, dag_run_id, task_id, try_number) DO UPDATE
+                SET ingestion_run_id = COALESCE(EXCLUDED.ingestion_run_id,
+                                                task_attempt.ingestion_run_id),
+                    batch_id = COALESCE(EXCLUDED.batch_id, task_attempt.batch_id),
+                    status = EXCLUDED.status,
+                    error_category = EXCLUDED.error_category,
+                    error_type = EXCLUDED.error_type,
+                    error_message = EXCLUDED.error_message
+                RETURNING *""",
+                (
+                    uuid4(),
+                    dag_id,
+                    dag_run_id,
+                    task_id,
+                    try_number,
+                    ingestion_run_id,
+                    batch_id,
+                    status,
+                    error_category,
+                    error_type,
+                    error_message,
                 ),
             )
             return cur.fetchone()

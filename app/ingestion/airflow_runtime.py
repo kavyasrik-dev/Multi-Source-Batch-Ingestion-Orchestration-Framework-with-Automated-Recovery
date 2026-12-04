@@ -23,6 +23,7 @@ from app.common.storage.naming import DataZone, data_object_key
 from app.connectors.base import ExtractedBatch, SourceMetadata, SourceObject, SourceRecord
 from app.ingestion.registry import DefaultAdapterFactory, RegistryConfig, SourceRegistry
 from app.publication.safe import PublishCounts, PublishRequest, SafeBatchPublisher
+from app.recovery.policy import DataQualityFailure
 from app.transformation.orders import OrderMapping, OrderTransformer
 from app.transformation.pipeline import TransformationPipeline
 from app.transformation.publication import MinioParquetPublisher
@@ -231,7 +232,7 @@ class AirflowBatchRuntime:
             ),
         )
         if not result.staging_objects:
-            raise ValueError("transformation produced no staging objects")
+            raise DataQualityFailure("transformation produced no staging objects")
         return {
             **reference,
             "accepted_count": result.accepted_count,
@@ -282,7 +283,7 @@ class AirflowBatchRuntime:
                 ),
             )
         if report.blocking_failed:
-            raise ValueError("blocking data-quality validation failed")
+            raise DataQualityFailure("blocking data-quality validation failed")
         return {**reference, "validation_rules": list(self.required_rules)}
 
     def publish(self, reference: dict[str, object]) -> dict[str, object]:
@@ -314,7 +315,7 @@ class AirflowBatchRuntime:
         rejected = _integer(reference, "rejected_count")
         published = _integer(reference, "published_count")
         if extracted != accepted + rejected or accepted != published:
-            raise ValueError("final reconciliation failed")
+            raise DataQualityFailure("final reconciliation failed")
         with psycopg.connect(self.database_url, autocommit=True) as connection:
             repository = self._repository(connection)
             batch = repository.get("batch_manifest", UUID(_text(reference, "batch_id")))
@@ -335,6 +336,42 @@ class AirflowBatchRuntime:
             "record_count": extracted,
             "published_count": published,
             "curated_manifest_uri": _text(reference, "curated_manifest_uri"),
+        }
+
+    def record_attempt(self, **values: object) -> dict:
+        """Persist one Airflow task try without exposing credentials through XCom."""
+        with psycopg.connect(self.database_url, autocommit=True) as connection:
+            return self._repository(connection).record_task_attempt(**values)
+
+    def fail_run(
+        self,
+        reference: dict[str, object],
+        *,
+        stage: str,
+        try_number: int,
+        category: str,
+        error_type: str,
+        error_message: str,
+    ) -> dict[str, object]:
+        """Make an exhausted or terminal task failure explicit in ingestion metadata."""
+        run_id = UUID(_text(reference, "run_id"))
+        with psycopg.connect(self.database_url, autocommit=True) as connection:
+            repository = self._repository(connection)
+            run = repository.get("ingestion_run", run_id)
+            if run is None:
+                raise KeyError(run_id)
+            if run["status"] == "running":
+                run = repository.transition("ingestion_run", run_id, "running", "failed")
+            elif run["status"] != "failed":
+                raise ValueError(f"cannot fail ingestion run in state {run['status']}")
+        return {
+            "run_id": str(run_id),
+            "status": "failed",
+            "stage": stage,
+            "try_number": try_number,
+            "error_category": category,
+            "error_type": error_type,
+            "error_message": error_message,
         }
 
     def _staging_records(self, reference: dict[str, object]) -> tuple[OrderRecord, ...]:

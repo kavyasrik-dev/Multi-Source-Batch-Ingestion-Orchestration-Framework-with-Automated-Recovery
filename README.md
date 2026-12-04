@@ -1,8 +1,8 @@
 # Multi-Source Batch Ingestion Framework
 
-Day 16 adds the scheduled main Airflow batch DAG, restart-safe MinIO payload handoffs, isolated
-Dagster checks, safe publication and final state/count reconciliation. It builds on the isolated
-Airflow 3 runtime, reconciled publication, Dagster asset graph, quality gates and source adapters.
+Day 17 adds centralized failure classification, transient-only exponential retries, persisted task
+attempts and explicit terminal ingestion-run outcomes. It builds on the scheduled main Airflow DAG,
+restart-safe MinIO handoffs, isolated Dagster checks and reconciled publication.
 No CI/CD is configured. See [local infrastructure](docs/design/local-infrastructure.md)
 for setup, service endpoints and the outstanding live Docker verification.
 See [metadata model](docs/design/metadata-model.md) for schema design, migrations,
@@ -31,6 +31,8 @@ See [Airflow local runtime](docs/design/airflow-runtime.md) for isolated images,
 local login, health verification, mounted DAGs and the bounded Dagster handoff.
 See [main batch ingestion DAG](docs/design/main-batch-dag.md) for the scheduled stage graph, pools,
 small-XCom contract, runtime configuration and end-to-end reconciliation procedure.
+See [failure policy](docs/design/failure-policy.md) for error categories, retry bounds, attempt
+persistence, terminal outcomes and failure-injection verification.
 
 ## Prerequisites and setup
 

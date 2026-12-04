@@ -8,6 +8,7 @@ from airflow.sdk import DAG, Param, get_current_context, task
 from airflow.utils.task_group import TaskGroup
 
 from app.ingestion.airflow_runtime import AirflowBatchRuntime
+from app.recovery.airflow import run_airflow_stage, terminal_failure_callback
 
 
 def _runtime() -> AirflowBatchRuntime:
@@ -26,7 +27,10 @@ with DAG(
     default_args={
         "retries": 2,
         "retry_delay": timedelta(minutes=2),
+        "retry_exponential_backoff": True,
+        "max_retry_delay": timedelta(minutes=15),
         "execution_timeout": timedelta(minutes=30),
+        "on_failure_callback": terminal_failure_callback,
     },
     params={
         "dataset": Param("orders", type="string", enum=["orders"]),
@@ -38,39 +42,63 @@ with DAG(
     @task(pool="ingestion_io")
     def discover_batch() -> dict[str, object]:
         context = get_current_context()
-        return _runtime().discover(
-            dataset=context["params"]["dataset"],
-            source=context["params"]["source"] or None,
-            logical_date=context["logical_date"],
+        runtime = _runtime()
+        return run_airflow_stage(
+            "discovery",
+            runtime,
+            lambda: runtime.discover(
+                dataset=context["params"]["dataset"],
+                source=context["params"]["source"] or None,
+                logical_date=context["logical_date"],
+            ),
         )
 
     @task(pool="metadata_db")
     def register_run(batch: dict[str, object]) -> dict[str, object]:
-        return _runtime().register(batch)
+        runtime = _runtime()
+        return run_airflow_stage(
+            "run_registration", runtime, lambda: runtime.register(batch), batch
+        )
 
     @task(pool="ingestion_io")
     def extract_batch(batch: dict[str, object]) -> dict[str, object]:
-        return _runtime().extract(batch)
+        runtime = _runtime()
+        return run_airflow_stage("extraction", runtime, lambda: runtime.extract(batch), batch)
 
     @task(pool="ingestion_io")
     def land_raw(extraction: dict[str, object]) -> dict[str, object]:
-        return _runtime().land(extraction)
+        runtime = _runtime()
+        return run_airflow_stage(
+            "raw_landing", runtime, lambda: runtime.land(extraction), extraction
+        )
 
     @task(pool="ingestion_io")
     def transform_batch(landed: dict[str, object]) -> dict[str, object]:
-        return _runtime().transform(landed)
+        runtime = _runtime()
+        return run_airflow_stage(
+            "transformation", runtime, lambda: runtime.transform(landed), landed
+        )
 
     @task(pool="metadata_db")
     def validate_batch(transformed: dict[str, object]) -> dict[str, object]:
-        return _runtime().validate(transformed)
+        runtime = _runtime()
+        return run_airflow_stage(
+            "validation", runtime, lambda: runtime.validate(transformed), transformed
+        )
 
     @task(pool="ingestion_io")
     def publish_batch(validated: dict[str, object]) -> dict[str, object]:
-        return _runtime().publish(validated)
+        runtime = _runtime()
+        return run_airflow_stage(
+            "publication", runtime, lambda: runtime.publish(validated), validated
+        )
 
-    @task(pool="metadata_db", retries=0)
+    @task(pool="metadata_db")
     def finalize_run(published: dict[str, object]) -> dict[str, object]:
-        return _runtime().finalize(published)
+        runtime = _runtime()
+        return run_airflow_stage(
+            "finalization", runtime, lambda: runtime.finalize(published), published
+        )
 
     with TaskGroup(group_id="batch_lifecycle"):
         discovered = discover_batch()
@@ -106,6 +134,7 @@ with DAG(
                 "DAGSTER_VALIDATION_RULES": "{{ var.value.dagster_validation_rules }}",
             },
             execution_timeout=timedelta(minutes=20),
+            retries=0,
             do_xcom_push=False,
         )
 
