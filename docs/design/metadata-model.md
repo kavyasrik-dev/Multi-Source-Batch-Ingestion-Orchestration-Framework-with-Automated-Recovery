@@ -17,7 +17,7 @@ configuration and diagnostic details, never passwords or tokens.
 | `source_config` | unique nonblank name | Connector kind, public config, enabled flag |
 | `ingestion_run` | source FK; unique `(id, source_id)` | Execution status and start/finish times |
 | `batch_manifest` | composite run/source FK; unique logical key and manifest URI | Batch identity, object/manifest integrity and processing state |
-| `checkpoint` | batch FK; unique `(batch_id, step)` | Resume position and cursor payload |
+| `checkpoint` | batch FK; unique `(batch_id, step)` | Advancing cursor state or immutable completed-step evidence |
 | `validation_result` | batch FK; unique `(batch_id, rule_name, attempt)` | Append-only rule outcome and checked/failed counts |
 | `recovery_event` | composite batch/run FK; unique `(batch_id, attempt)` | Recovery action, state and diagnostic details |
 | `task_attempt` | unique `(dag_id, dag_run_id, task_id, try_number)` | Airflow try outcome and failure category, optionally linked to ingestion run/batch |
@@ -79,6 +79,8 @@ missing row or stale expected status raises `StateConflict`; an invalid edge rai
 Psycopg CheckViolation. Checkpoint upserts strictly advance position and raise
 `StaleCheckpoint` on lower or equal writes; their previous payload is preserved.
 Direct SQL can bypass the checkpoint monotonicity convention, so use the repository.
+`complete_step` is the separate idempotent boundary API: an identical repeat returns the stored row,
+while different evidence for an already completed step is rejected.
 
 ## Migrations and local use
 

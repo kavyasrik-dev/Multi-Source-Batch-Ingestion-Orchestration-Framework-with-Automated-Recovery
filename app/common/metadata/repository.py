@@ -354,6 +354,100 @@ class MetadataRepository:
                 raise StaleCheckpoint(step)
             return row
 
+    def complete_step(
+        self, batch_id: UUID, step: str, position: int, payload: dict[str, Any]
+    ) -> dict:
+        """Record an immutable completed boundary or return its identical prior completion."""
+        if not step.strip() or position < 0:
+            raise ValueError("step and a nonnegative position are required")
+        with self._cursor() as cur:
+            cur.execute(
+                """INSERT INTO checkpoint(id, batch_id, step, position, payload)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (batch_id, step) DO NOTHING
+                RETURNING *""",
+                (uuid4(), batch_id, step, position, Jsonb(payload)),
+            )
+            row = cur.fetchone()
+            if row is not None:
+                return row
+            cur.execute(
+                """SELECT * FROM checkpoint
+                WHERE batch_id = %s AND step = %s FOR UPDATE""",
+                (batch_id, step),
+            )
+            row = cur.fetchone()
+            if row is None or row["position"] != position or row["payload"] != payload:
+                raise StaleCheckpoint(f"completed step conflicts: {step}")
+            return row
+
+    def load_checkpoint(self, batch_id: UUID, step: str) -> dict | None:
+        """Load one completed boundary by stable batch identity and step name."""
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT * FROM checkpoint WHERE batch_id = %s AND step = %s",
+                (batch_id, step),
+            )
+            return cur.fetchone()
+
+    def list_checkpoints(self, batch_id: UUID) -> tuple[dict, ...]:
+        """List durable batch boundaries in creation order."""
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT * FROM checkpoint WHERE batch_id = %s
+                ORDER BY created_at, step""",
+                (batch_id,),
+            )
+            return tuple(cur.fetchall())
+
+    def load_batch_recovery(self, batch_id: UUID) -> dict:
+        """Resolve the batch, owning run and source needed by explicit recovery."""
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT batch.*, run.status AS run_status, source.name AS source_name
+                FROM batch_manifest AS batch
+                JOIN ingestion_run AS run ON run.id = batch.run_id
+                JOIN source_config AS source ON source.id = batch.source_id
+                WHERE batch.id = %s""",
+                (batch_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(batch_id)
+            return row
+
+    def start_recovery(self, batch_id: UUID, mode: str) -> dict:
+        """Atomically allocate and start the next explicit recovery attempt."""
+        if mode not in {"auto", "raw", "staging", "publish"}:
+            raise ValueError("unsupported recovery mode")
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT run_id FROM batch_manifest WHERE id = %s FOR UPDATE""",
+                (batch_id,),
+            )
+            batch = cur.fetchone()
+            if batch is None:
+                raise KeyError(batch_id)
+            cur.execute(
+                """SELECT COALESCE(MAX(attempt), 0) + 1 AS attempt
+                FROM recovery_event WHERE batch_id = %s""",
+                (batch_id,),
+            )
+            attempt = cur.fetchone()["attempt"]
+            event_id = uuid4()
+            cur.execute(
+                """INSERT INTO recovery_event
+                (id, batch_id, run_id, attempt, action, status, details)
+                VALUES (%s, %s, %s, %s, 'replay', 'pending', %s)""",
+                (event_id, batch_id, batch["run_id"], attempt, Jsonb({"mode": mode})),
+            )
+            cur.execute(
+                """UPDATE recovery_event SET status = 'running'
+                WHERE id = %s RETURNING *""",
+                (event_id,),
+            )
+            return cur.fetchone()
+
     def load_source_watermark(self, source_id: UUID) -> dict:
         """Create and lock-free read a nullable initial watermark for a configured source."""
         with self._cursor() as cur:

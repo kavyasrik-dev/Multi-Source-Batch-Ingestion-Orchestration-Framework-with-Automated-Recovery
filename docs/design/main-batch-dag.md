@@ -40,3 +40,5 @@ present, unpause `main_batch_ingestion`, and trigger it with `dataset=orders`. A
 The runtime deliberately fails finalization if any count or persisted state does not reconcile.
 Task-try evidence and terminal run behavior are defined in
 [failure classification and retry policy](failure-policy.md).
+Durable output checkpoints and explicit batch replay are defined in
+[checkpointing and restart-safe recovery](restart-safe-recovery.md).

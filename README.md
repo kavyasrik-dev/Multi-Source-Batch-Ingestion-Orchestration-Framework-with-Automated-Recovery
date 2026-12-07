@@ -1,8 +1,8 @@
 # Multi-Source Batch Ingestion Framework
 
-Day 17 adds centralized failure classification, transient-only exponential retries, persisted task
-attempts and explicit terminal ingestion-run outcomes. It builds on the scheduled main Airflow DAG,
-restart-safe MinIO handoffs, isolated Dagster checks and reconciled publication.
+Day 18 adds durable step checkpoints, verified skip/resume behavior, retained-raw replay and an
+explicit failed-batch recovery command. It builds on classified retries, the scheduled Airflow DAG,
+restart-safe MinIO handoffs and manifest-last reconciled publication.
 No CI/CD is configured. See [local infrastructure](docs/design/local-infrastructure.md)
 for setup, service endpoints and the outstanding live Docker verification.
 See [metadata model](docs/design/metadata-model.md) for schema design, migrations,
@@ -33,6 +33,8 @@ See [main batch ingestion DAG](docs/design/main-batch-dag.md) for the scheduled 
 small-XCom contract, runtime configuration and end-to-end reconciliation procedure.
 See [failure policy](docs/design/failure-policy.md) for error categories, retry bounds, attempt
 persistence, terminal outcomes and failure-injection verification.
+See [restart-safe recovery](docs/design/restart-safe-recovery.md) for durable boundaries, replay
+modes, output verification and interruption behavior.
 
 ## Prerequisites and setup
 

@@ -7,7 +7,7 @@ DAGSTER_PYTHON ?= .venv-dagster/bin/python
 STACK = $(COMPOSE) --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)"
 AIRFLOW_STACK = $(STACK) --profile airflow
 
-.PHONY: help install-dev install-dagster lint format test-unit test-dagster test-metadata test-storage metadata-migrate compose-check compose-up compose-down compose-logs compose-verify airflow-check airflow-build airflow-init airflow-up airflow-stop airflow-logs airflow-verify
+.PHONY: help install-dev install-dagster lint format test-unit test-dagster test-metadata test-storage metadata-migrate compose-check compose-up compose-down compose-logs compose-verify airflow-check airflow-build airflow-init airflow-up airflow-stop airflow-logs airflow-verify recover-batch
 
 help:
 	@echo "install-dev: install editable project and pinned development tools"
@@ -19,6 +19,7 @@ help:
 	@echo "compose-verify: verify health, bucket initialization and restart persistence"
 	@echo "airflow-init / airflow-up / airflow-stop: local Airflow lifecycle"
 	@echo "airflow-verify: check API, scheduler, DAG discovery and smoke DAG"
+	@echo "recover-batch: resume BATCH_ID from RECOVERY_MODE=auto|raw|staging|publish"
 
 install-dev:
 	$(PYTHON) -m pip install -e ".[dev]"
@@ -85,3 +86,8 @@ airflow-logs:
 
 airflow-verify:
 	$(PYTHON) scripts/verify_airflow.py --env-file "$(ENV_FILE)" --compose-file "$(COMPOSE_FILE)"
+
+recover-batch:
+	@test -n "$(BATCH_ID)" || (echo "BATCH_ID is required" && exit 2)
+	$(AIRFLOW_STACK) exec airflow-scheduler python -m app.recovery.cli \
+		--batch-id "$(BATCH_ID)" --mode "$(or $(RECOVERY_MODE),auto)"

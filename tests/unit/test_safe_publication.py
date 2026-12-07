@@ -31,6 +31,7 @@ class FakeStore:
         }
         self.fail_final_key = None
         self.corrupt_temporary_download = False
+        self.hard_interrupt_key = None
 
     def download(self, bucket, key, *, expected_sha256=None):
         payload = self.objects[(bucket, key)]
@@ -45,6 +46,8 @@ class FakeStore:
         return (bucket, key) in self.objects
 
     def upload_if_absent(self, bucket, key, data, *, content_type):
+        if bucket == "curated" and key == self.hard_interrupt_key:
+            raise HardInterrupt("worker terminated")
         if bucket == "curated" and key == self.fail_final_key:
             raise ConnectionError("interrupted publish")
         location = (bucket, key)
@@ -58,6 +61,10 @@ class FakeStore:
 
     def curated_keys(self):
         return {key for bucket, key in self.objects if bucket == "curated"}
+
+
+class HardInterrupt(BaseException):
+    pass
 
 
 class FakeRepository:
@@ -127,6 +134,24 @@ def test_repeated_publish_is_idempotent_and_preserves_identical_outputs():
     assert first.manifest.checksum_sha256 == second.manifest.checksum_sha256
     assert store.objects == first_objects
     assert len(repository.commits) == 2
+
+
+def test_hard_interruption_during_publication_resumes_without_duplicate_curated_output():
+    store, repository = FakeStore(), FakeRepository()
+    store.hard_interrupt_key = KEYS[1]
+    publisher = SafeBatchPublisher(store, repository, row_counter=rows)
+
+    with pytest.raises(HardInterrupt, match="worker terminated"):
+        publisher.publish(request())
+    assert store.curated_keys() == {KEYS[0]}
+
+    store.hard_interrupt_key = None
+    result = publisher.publish(request())
+
+    assert result.published_row_count == 3
+    assert store.curated_keys() == {*KEYS, result.manifest.key}
+    assert not any(key.startswith("_temporary/") for key in store.curated_keys())
+    assert len(repository.commits) == 1
 
 
 def test_checksum_mismatch_prevents_final_output_and_metadata_commit():

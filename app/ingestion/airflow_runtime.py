@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from io import BytesIO
 from typing import Any
+from urllib.parse import urlparse
 from uuid import UUID
 
 import psycopg
@@ -150,11 +151,18 @@ class AirflowBatchRuntime:
                 batch = repository.get_registered_batch(
                     discovered.source.source_id, discovered.logical_batch_key
                 )
-                if batch is None or batch["run_status"] not in {"created", "running"}:
+                if batch is None or batch["run_status"] not in {
+                    "created",
+                    "running",
+                    "failed",
+                    "succeeded",
+                }:
                     raise RuntimeError("logical batch belongs to a non-resumable run")
                 run = {"id": batch["run_id"], "status": batch["run_status"]}
                 if run["status"] == "created":
                     repository.transition("ingestion_run", run["id"], "created", "running")
+                elif run["status"] == "failed":
+                    repository.transition("ingestion_run", run["id"], "failed", "running")
         return {
             **reference,
             "run_id": str(run["id"]),
@@ -162,6 +170,9 @@ class AirflowBatchRuntime:
         }
 
     def extract(self, reference: dict[str, object]) -> dict[str, object]:
+        restored = self._restore_raw(reference)
+        if restored is not None:
+            return restored
         discovered = self._find(_text(reference, "logical_batch_key"))
         batch_id = UUID(_text(reference, "batch_id"))
         logical_date = date.fromisoformat(_text(reference, "logical_date"))
@@ -180,6 +191,9 @@ class AirflowBatchRuntime:
         }
 
     def land(self, reference: dict[str, object]) -> dict[str, object]:
+        restored = self._restore_raw(reference)
+        if restored is not None:
+            return restored
         batch_id = UUID(_text(reference, "batch_id"))
         manifest = BatchManifest(
             source=_text(reference, "source"),
@@ -199,9 +213,19 @@ class AirflowBatchRuntime:
             )
             registrar = ManifestRegistrar(self.store, repository)
             registered = registrar.register(manifest)
-        return {**reference, "raw_manifest_uri": registered.manifest_object.uri}
+            completed = {
+                "raw_key": manifest.object_key,
+                "raw_checksum": manifest.checksum_sha256,
+                "raw_bytes": manifest.byte_count,
+                "raw_manifest_uri": registered.manifest_object.uri,
+            }
+            repository.complete_step(batch_id, "raw_landed", manifest.record_count, completed)
+        return {**reference, **completed}
 
     def transform(self, reference: dict[str, object]) -> dict[str, object]:
+        restored = self._restore_staging(reference)
+        if restored is not None:
+            return restored
         source = _text(reference, "source")
         try:
             mapping = self.order_mappings[source]
@@ -233,15 +257,33 @@ class AirflowBatchRuntime:
         )
         if not result.staging_objects:
             raise DataQualityFailure("transformation produced no staging objects")
-        return {
-            **reference,
+        completed = {
             "accepted_count": result.accepted_count,
             "rejected_count": result.rejected_count,
             "staging_keys": [item.key for item in result.staging_objects],
+            "staging_objects": [
+                {
+                    "key": item.key,
+                    "checksum_sha256": item.checksum_sha256,
+                    "bytes": item.byte_count,
+                }
+                for item in result.staging_objects
+            ],
             "rejected_uri": result.rejected_object.uri if result.rejected_object else None,
         }
+        with psycopg.connect(self.database_url, autocommit=True) as connection:
+            self._repository(connection).complete_step(
+                UUID(_text(reference, "batch_id")),
+                "staging_written",
+                result.accepted_count,
+                completed,
+            )
+        return {**reference, **completed}
 
     def validate(self, reference: dict[str, object]) -> dict[str, object]:
+        restored = self._restore_validation(reference)
+        if restored is not None:
+            return restored
         records = self._staging_records(reference)
         checks = (
             QualityCheck(
@@ -284,9 +326,20 @@ class AirflowBatchRuntime:
             )
         if report.blocking_failed:
             raise DataQualityFailure("blocking data-quality validation failed")
-        return {**reference, "validation_rules": list(self.required_rules)}
+        completed = {"validation_rules": list(self.required_rules), "validation_attempt": 1}
+        with psycopg.connect(self.database_url, autocommit=True) as connection:
+            self._repository(connection).complete_step(
+                UUID(_text(reference, "batch_id")),
+                "validated",
+                len(records),
+                completed,
+            )
+        return {**reference, **completed}
 
     def publish(self, reference: dict[str, object]) -> dict[str, object]:
+        restored = self._restore_publication(reference)
+        if restored is not None:
+            return restored
         request = PublishRequest(
             batch_id=UUID(_text(reference, "batch_id")),
             dataset=_text(reference, "dataset"),
@@ -310,6 +363,9 @@ class AirflowBatchRuntime:
         }
 
     def finalize(self, reference: dict[str, object]) -> dict[str, object]:
+        restored = self._restore_finalization(reference)
+        if restored is not None:
+            return restored
         extracted = _integer(reference, "record_count")
         accepted = _integer(reference, "accepted_count")
         rejected = _integer(reference, "rejected_count")
@@ -327,7 +383,7 @@ class AirflowBatchRuntime:
                 raise ValueError("ingestion run is not finalizable")
             if run["status"] == "running":
                 repository.transition("ingestion_run", run_id, "running", "succeeded")
-        return {
+        completed = {
             "dataset": _text(reference, "dataset"),
             "source": _text(reference, "source"),
             "run_id": _text(reference, "run_id"),
@@ -337,6 +393,11 @@ class AirflowBatchRuntime:
             "published_count": published,
             "curated_manifest_uri": _text(reference, "curated_manifest_uri"),
         }
+        with psycopg.connect(self.database_url, autocommit=True) as connection:
+            self._repository(connection).complete_step(
+                UUID(_text(reference, "batch_id")), "finalized", published, completed
+            )
+        return completed
 
     def record_attempt(self, **values: object) -> dict:
         """Persist one Airflow task try without exposing credentials through XCom."""
@@ -373,6 +434,222 @@ class AirflowBatchRuntime:
             "error_type": error_type,
             "error_message": error_message,
         }
+
+    def recover(self, batch_id: UUID, mode: str = "auto") -> dict[str, object]:
+        """Resume an explicit failed batch from the requested verified safe boundary."""
+        if mode not in {"auto", "raw", "staging", "publish"}:
+            raise ValueError("mode must be auto, raw, staging, or publish")
+        with psycopg.connect(self.database_url, autocommit=True) as connection:
+            repository = self._repository(connection)
+            state = repository.load_batch_recovery(batch_id)
+            if state["run_status"] not in {"failed", "running", "succeeded"}:
+                raise ValueError(f"batch run is not recoverable from {state['run_status']}")
+            if state["logical_date"] is None:
+                raise ValueError("batch has no durable raw landing boundary to recover")
+            event = repository.start_recovery(batch_id, mode)
+            if state["run_status"] == "failed":
+                repository.transition("ingestion_run", state["run_id"], "failed", "running")
+        reference = {
+            "dataset": "orders",
+            "source": state["source_name"],
+            "logical_batch_key": state["logical_batch_key"],
+            "source_locator": state["object_uri"],
+            "record_count": state["record_count"],
+            "logical_date": state["logical_date"].isoformat(),
+            "run_id": str(state["run_id"]),
+            "batch_id": str(batch_id),
+        }
+        try:
+            if mode == "staging" or mode == "publish":
+                reference = self._required_restored(
+                    self._restore_staging(reference), "staging_written"
+                )
+            else:
+                if mode == "raw":
+                    reference = self._required_restored(self._restore_raw(reference), "raw_landed")
+                else:
+                    reference = self.extract(reference)
+                    reference = self.land(reference)
+                reference = self.transform(reference)
+            if mode == "publish":
+                reference = self._required_restored(
+                    self._restore_validation(reference), "validated"
+                )
+            else:
+                reference = self.validate(reference)
+            reference = self.publish(reference)
+            result = self.finalize(reference)
+        except Exception:
+            with psycopg.connect(self.database_url, autocommit=True) as connection:
+                repository = self._repository(connection)
+                repository.transition("recovery_event", event["id"], "running", "failed")
+                run = repository.get("ingestion_run", state["run_id"])
+                if run is not None and run["status"] == "running":
+                    repository.transition("ingestion_run", state["run_id"], "running", "failed")
+            raise
+        with psycopg.connect(self.database_url, autocommit=True) as connection:
+            self._repository(connection).transition(
+                "recovery_event", event["id"], "running", "succeeded"
+            )
+        return {**result, "recovery_attempt": event["attempt"], "replay_mode": mode}
+
+    @staticmethod
+    def _required_restored(reference: dict[str, object] | None, step: str) -> dict[str, object]:
+        if reference is None:
+            raise ValueError(f"recovery mode requires completed {step} checkpoint")
+        return reference
+
+    def _restore_raw(self, reference: dict[str, object]) -> dict[str, object] | None:
+        batch_id = _optional_batch_id(reference)
+        if batch_id is None:
+            return None
+        checkpoint = self._load_checkpoint(batch_id, "raw_landed")
+        if checkpoint is None:
+            with psycopg.connect(self.database_url, autocommit=True) as connection:
+                repository = self._repository(connection)
+                batch = repository.get("batch_manifest", batch_id)
+                if batch is None or batch.get("manifest_uri") is None:
+                    return None
+                bucket, key = _s3_location(batch["object_uri"])
+                if bucket != DataZone.RAW.bucket:
+                    raise ValueError("registered landed object is outside the raw bucket")
+                payload = {
+                    "raw_key": key,
+                    "raw_checksum": batch["content_checksum_sha256"],
+                    "raw_bytes": batch["content_bytes"],
+                    "raw_manifest_uri": batch["manifest_uri"],
+                }
+                checkpoint = repository.complete_step(
+                    batch_id, "raw_landed", batch["record_count"], payload
+                )
+        payload = checkpoint["payload"]
+        key = _text(payload, "raw_key")
+        checksum = _text(payload, "raw_checksum")
+        content = self.store.download(DataZone.RAW.bucket, key, expected_sha256=checksum)
+        if len(content) != _integer(payload, "raw_bytes"):
+            raise ValueError("raw checkpoint byte count does not match retained payload")
+        manifest_uri = _text(payload, "raw_manifest_uri")
+        manifest_bucket, manifest_key = _s3_location(manifest_uri)
+        if manifest_bucket != DataZone.RAW.bucket:
+            raise ValueError("raw checkpoint manifest is outside the raw bucket")
+        manifest = BatchManifest.from_bytes(self.store.download(manifest_bucket, manifest_key))
+        if (
+            manifest.batch_id != batch_id
+            or manifest.object_key != key
+            or manifest.checksum_sha256 != checksum
+            or manifest.byte_count != len(content)
+            or manifest.record_count != checkpoint["position"]
+        ):
+            raise ValueError("raw checkpoint manifest does not match batch identity")
+        return {**reference, **payload}
+
+    def _restore_staging(self, reference: dict[str, object]) -> dict[str, object] | None:
+        batch_id = _optional_batch_id(reference)
+        if batch_id is None:
+            return None
+        checkpoint = self._load_checkpoint(batch_id, "staging_written")
+        if checkpoint is None:
+            return None
+        payload = checkpoint["payload"]
+        objects = payload.get("staging_objects")
+        if not isinstance(objects, list) or not objects:
+            raise ValueError("staging checkpoint contains no object evidence")
+        keys = []
+        for item in objects:
+            if not isinstance(item, dict):
+                raise ValueError("staging checkpoint object evidence is invalid")
+            key = _text(item, "key")
+            content = self.store.download(
+                DataZone.STAGING.bucket,
+                key,
+                expected_sha256=_text(item, "checksum_sha256"),
+            )
+            if len(content) != _integer(item, "bytes"):
+                raise ValueError("staging checkpoint byte count does not match object")
+            keys.append(key)
+        if keys != payload.get("staging_keys"):
+            raise ValueError("staging checkpoint keys do not match object evidence")
+        restored = {**reference, **payload}
+        if len(self._staging_records(restored)) != checkpoint["position"]:
+            raise ValueError("staging checkpoint row count does not match Parquet objects")
+        return restored
+
+    def _restore_validation(self, reference: dict[str, object]) -> dict[str, object] | None:
+        batch_id = _optional_batch_id(reference)
+        if batch_id is None:
+            return None
+        checkpoint = self._load_checkpoint(batch_id, "validated")
+        if checkpoint is None:
+            return None
+        payload = checkpoint["payload"]
+        rules = tuple(_strings(payload, "validation_rules"))
+        if rules != self.required_rules:
+            raise ValueError("validation checkpoint rules differ from runtime policy")
+        with psycopg.connect(self.database_url, autocommit=True) as connection:
+            self._repository(connection).assert_publishable(
+                batch_id,
+                required_rules=rules,
+                validation_attempt=_integer(payload, "validation_attempt"),
+            )
+        return {**reference, **payload}
+
+    def _restore_publication(self, reference: dict[str, object]) -> dict[str, object] | None:
+        batch_id = _optional_batch_id(reference)
+        if batch_id is None:
+            return None
+        checkpoint = self._load_checkpoint(batch_id, "publish")
+        if checkpoint is None:
+            return None
+        with psycopg.connect(self.database_url, autocommit=True) as connection:
+            batch = self._repository(connection).get("batch_manifest", batch_id)
+        if batch is None or batch["status"] != "curated":
+            raise ValueError("publish checkpoint exists without curated batch state")
+        manifest_uri = batch["curated_manifest_uri"]
+        bucket, key = _s3_location(manifest_uri)
+        if bucket != DataZone.CURATED.bucket:
+            raise ValueError("curated manifest is outside the curated bucket")
+        self.store.download(
+            bucket,
+            key,
+            expected_sha256=batch["curated_manifest_checksum_sha256"],
+        )
+        staging = self._required_restored(self._restore_staging(reference), "staging_written")
+        for item in staging["staging_objects"]:
+            self.store.download(
+                DataZone.CURATED.bucket,
+                _text(item, "key"),
+                expected_sha256=_text(item, "checksum_sha256"),
+            )
+        return {
+            **staging,
+            "curated_manifest_uri": manifest_uri,
+            "published_count": batch["published_record_count"],
+            "curated_keys": list(staging["staging_keys"]),
+        }
+
+    def _restore_finalization(self, reference: dict[str, object]) -> dict[str, object] | None:
+        batch_id = _optional_batch_id(reference)
+        if batch_id is None:
+            return None
+        checkpoint = self._load_checkpoint(batch_id, "finalized")
+        if checkpoint is None:
+            return None
+        payload = checkpoint["payload"]
+        with psycopg.connect(self.database_url, autocommit=True) as connection:
+            repository = self._repository(connection)
+            run = repository.get("ingestion_run", UUID(_text(payload, "run_id")))
+            batch = repository.get("batch_manifest", batch_id)
+        if run is None or run["status"] != "succeeded":
+            raise ValueError("finalized checkpoint exists without succeeded run state")
+        if batch is None or batch["status"] != "curated":
+            raise ValueError("finalized checkpoint exists without curated batch state")
+        if checkpoint["position"] != batch["published_record_count"]:
+            raise ValueError("finalized checkpoint count differs from curated batch")
+        return payload
+
+    def _load_checkpoint(self, batch_id: UUID, step: str) -> dict | None:
+        with psycopg.connect(self.database_url, autocommit=True) as connection:
+            return self._repository(connection).load_checkpoint(batch_id, step)
 
     def _staging_records(self, reference: dict[str, object]) -> tuple[OrderRecord, ...]:
         records: list[OrderRecord] = []
@@ -483,3 +760,21 @@ def _json_value(value: object) -> object:
     if isinstance(value, (list, tuple)):
         return [_json_value(item) for item in value]
     raise TypeError(f"unsupported extracted value type: {type(value).__name__}")
+
+
+def _optional_batch_id(reference: dict[str, object]) -> UUID | None:
+    value = reference.get("batch_id")
+    if not isinstance(value, str):
+        return None
+    try:
+        return UUID(value)
+    except ValueError:
+        return None
+
+
+def _s3_location(uri: str) -> tuple[str, str]:
+    parsed = urlparse(uri)
+    key = parsed.path.lstrip("/")
+    if parsed.scheme != "s3" or not parsed.netloc or not key:
+        raise ValueError("checkpoint object URI must be a complete s3:// URI")
+    return parsed.netloc, key

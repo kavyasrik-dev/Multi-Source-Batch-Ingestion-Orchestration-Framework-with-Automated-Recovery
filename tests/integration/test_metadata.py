@@ -269,6 +269,29 @@ def test_checkpoints_reject_stale_and_equal_positions(repo):
     assert repo.get("checkpoint", first["id"])["position"] == 10
 
 
+def test_completed_boundaries_and_recovery_lookup_are_idempotent(repo):
+    source, run, batch = seed(repo)
+    evidence = {"object_uri": "s3://raw/orders/manifest.json", "checksum": "a" * 64}
+    first = repo.complete_step(batch["id"], "raw_landed", 5, evidence)
+    repeated = repo.complete_step(batch["id"], "raw_landed", 5, evidence)
+    assert repeated["id"] == first["id"]
+    assert repo.load_checkpoint(batch["id"], "raw_landed")["payload"] == evidence
+    assert [item["step"] for item in repo.list_checkpoints(batch["id"])] == ["raw_landed"]
+    with pytest.raises(StaleCheckpoint, match="conflicts"):
+        repo.complete_step(batch["id"], "raw_landed", 5, {"checksum": "b" * 64})
+
+    repo.transition("ingestion_run", run["id"], "created", "running")
+    repo.transition("ingestion_run", run["id"], "running", "failed")
+    state = repo.load_batch_recovery(batch["id"])
+    assert state["source_name"] == source["name"]
+    assert state["run_status"] == "failed"
+    recovery = repo.start_recovery(batch["id"], "raw")
+    assert recovery["attempt"] == 1
+    assert recovery["status"] == "running"
+    assert recovery["details"] == {"mode": "raw"}
+    repo.transition("recovery_event", recovery["id"], "running", "succeeded")
+
+
 def test_manifest_registration_is_idempotent_and_conflict_safe(repo):
     source, _, batch = seed(repo)
     values = {
