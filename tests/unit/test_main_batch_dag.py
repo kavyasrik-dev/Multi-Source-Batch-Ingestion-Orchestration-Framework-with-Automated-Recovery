@@ -38,6 +38,8 @@ def test_main_dag_is_bounded_scheduled_and_uses_only_small_xcom_references():
     assert '"retry_exponential_backoff": True' in source
     assert '"max_retry_delay": timedelta(minutes=15)' in source
     assert '"on_failure_callback": terminal_failure_callback' in source
+    assert '"on_retry_callback": task_retry_callback' in source
+    assert '"on_success_callback": task_success_callback' in source
     assert 'pool="ingestion_io"' in source
     assert 'pool="metadata_db"' in source
     assert '"--check-only"' in source

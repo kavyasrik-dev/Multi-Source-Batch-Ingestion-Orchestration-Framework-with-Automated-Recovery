@@ -11,6 +11,7 @@ from typing import Protocol
 from uuid import UUID
 
 from app.common.contracts.orders import OrderRecord, RecordValidationError
+from app.common.observability import batch_trace_id, redact
 from app.common.storage.minio import MinioObjectStore, StoredObject
 from app.common.storage.naming import DataZone, batch_prefix
 from app.connectors.base import ExtractedBatch
@@ -198,17 +199,25 @@ class TransformationPipeline:
     ) -> StoredObject | None:
         if not rejected:
             return None
+        trace_id = batch_trace_id(batch_id)
         lines = []
         for row in rejected:
             document = {
+                "source": source,
+                "batch_id": str(batch_id),
+                "trace_id": str(trace_id),
+                "reason_category": "transformation",
                 "line_number": row.line_number,
                 "reasons": dict(sorted(row.reasons.items())),
-                "values": _json_value(dict(row.values)),
+                "values": _json_value(redact(dict(row.values))),
             }
             lines.append(json.dumps(document, sort_keys=True, separators=(",", ":")))
         payload = ("\n".join(lines) + "\n").encode()
         digest = hashlib.sha256(payload).hexdigest()[:16]
-        key = f"{batch_prefix(source, ingest_date, batch_id)}/rejections/rejected-{digest}.jsonl"
+        key = (
+            f"{batch_prefix(source, ingest_date, batch_id)}/rejected/"
+            f"reason=transformation/trace_id={trace_id}/rejected-{digest}.jsonl"
+        )
         return self.store.upload_if_absent(
             DataZone.REJECTED.bucket,
             key,

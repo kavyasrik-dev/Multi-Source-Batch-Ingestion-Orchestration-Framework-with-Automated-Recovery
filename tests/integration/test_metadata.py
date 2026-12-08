@@ -23,11 +23,13 @@ from app.common.metadata.repository import (
     DuplicateBatch,
     ManifestConflict,
     MetadataRepository,
+    OperationalEventConflict,
     PublicationConflict,
     StaleCheckpoint,
     StateConflict,
     ValidationConflict,
 )
+from app.common.observability import REDACTED, batch_trace_id
 
 pytestmark = pytest.mark.integration
 
@@ -60,30 +62,30 @@ def seed(repo):
 
 def test_migrations_reapply_and_rollback(database):
     conn, schema, _ = database
-    assert migrate(conn, schema) == 7
+    assert migrate(conn, schema) == 8
     with pytest.raises(ValueError, match="Downgrade"):
         migrate(conn, schema, target=0)
     assert migrate(conn, schema, target=0, allow_downgrade=True) == 0
     assert (
         conn.execute("SELECT to_regclass(%s)", (schema + ".source_config",)).fetchone()[0] is None
     )
-    assert migrate(conn, schema) == 7
+    assert migrate(conn, schema) == 8
 
 
 def test_failed_migration_rolls_back_all_pending_ddl(database, tmp_path):
     conn, schema, _ = database
     for path in MIGRATIONS.glob("*.sql"):
         shutil.copy(path, tmp_path)
-    (tmp_path / "0008_broken.up.sql").write_text(
+    (tmp_path / "0009_broken.up.sql").write_text(
         "CREATE TABLE must_rollback(id integer); SELECT 1 / 0;", encoding="utf-8"
     )
-    (tmp_path / "0008_broken.down.sql").write_text("DROP TABLE must_rollback;", encoding="utf-8")
+    (tmp_path / "0009_broken.down.sql").write_text("DROP TABLE must_rollback;", encoding="utf-8")
     with pytest.raises(DivisionByZero):
         migrate(conn, schema, directory=tmp_path)
     assert (
         conn.execute("SELECT to_regclass(%s)", (schema + ".must_rollback",)).fetchone()[0] is None
     )
-    assert migrate(conn, schema) == 7
+    assert migrate(conn, schema) == 8
 
 
 def test_migration_checksum_tampering_is_rejected(database, tmp_path):
@@ -285,11 +287,47 @@ def test_completed_boundaries_and_recovery_lookup_are_idempotent(repo):
     state = repo.load_batch_recovery(batch["id"])
     assert state["source_name"] == source["name"]
     assert state["run_status"] == "failed"
-    recovery = repo.start_recovery(batch["id"], "raw")
+    recovery = repo.start_recovery(batch["id"], "raw", "integration-test", "retry fixture")
     assert recovery["attempt"] == 1
     assert recovery["status"] == "running"
-    assert recovery["details"] == {"mode": "raw"}
+    assert recovery["details"] == {
+        "mode": "raw",
+        "operator_id": "integration-test",
+        "remediation_reason": "retry fixture",
+    }
     repo.transition("recovery_event", recovery["id"], "running", "succeeded")
+
+
+def test_operational_events_are_redacted_idempotent_and_append_only(repo):
+    source, run, batch = seed(repo)
+    trace_id = batch_trace_id(batch["id"])
+    values = {
+        "event_key": f"test:{batch['id']}:failed",
+        "trace_id": trace_id,
+        "event_type": "task_failed",
+        "severity": "error",
+        "source": "airflow",
+        "ingestion_run_id": run["id"],
+        "batch_id": batch["id"],
+        "dag_id": "main_batch_ingestion",
+        "dag_run_id": "manual__trace-test",
+        "task_id": "batch_lifecycle.validate_batch",
+        "try_number": 1,
+        "context": {
+            "authorization": "Bearer should-not-persist",
+            "record": {"customer_id": "customer-7", "amount": "10.00"},
+            "category": "data_quality",
+        },
+    }
+    first = repo.append_operational_event(**values)
+    repeated = repo.append_operational_event(**values)
+    assert repeated["id"] == first["id"]
+    assert first["trace_id"] == trace_id
+    assert first["context"]["authorization"] == REDACTED
+    assert first["context"]["record"] == REDACTED
+    assert repo.list_operational_events(batch["id"])[0]["event_key"] == values["event_key"]
+    with pytest.raises(OperationalEventConflict):
+        repo.append_operational_event(**{**values, "severity": "warning"})
 
 
 def test_manifest_registration_is_idempotent_and_conflict_safe(repo):

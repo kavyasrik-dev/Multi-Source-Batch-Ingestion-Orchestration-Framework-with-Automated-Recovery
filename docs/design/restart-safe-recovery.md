@@ -30,7 +30,8 @@ still see a batch only when both its final manifest and PostgreSQL `curated` sta
 Run recovery only with an explicit metadata batch UUID:
 
 ```powershell
-make recover-batch BATCH_ID=12345678-1234-5678-9234-567812345678 RECOVERY_MODE=auto
+make recover-batch BATCH_ID=12345678-1234-5678-9234-567812345678 RECOVERY_MODE=auto `
+  OPERATOR_ID=on-call@example.test REMEDIATION_REASON="corrected source mapping"
 ```
 
 Explicit recovery requires a durable raw landing boundary; a failure before raw registration has no
@@ -41,7 +42,8 @@ The equivalent container command is:
 ```powershell
 docker compose --env-file .env -f infrastructure/docker/compose.yaml --profile airflow `
   exec airflow-scheduler python -m app.recovery.cli `
-  --batch-id 12345678-1234-5678-9234-567812345678 --mode auto
+  --batch-id 12345678-1234-5678-9234-567812345678 --mode auto `
+  --operator on-call@example.test --reason "corrected source mapping"
 ```
 
 Modes are:
@@ -52,9 +54,11 @@ Modes are:
 - `staging`: require verified staging evidence and resume with validation.
 - `publish`: require verified staging and validation evidence and resume with publication.
 
-Each invocation creates a numbered `recovery_event`, changes a failed ingestion run back to
-`running`, and makes both recovery and ingestion terminal states explicit on success or failure.
-The command emits only a compact JSON result.
+Each invocation requires operator identity and a remediation reason, creates a numbered
+`recovery_event`, and appends `recovery_started` plus a terminal `recovery_succeeded` or
+`recovery_failed` operational event. Earlier attempts remain immutable. A failed ingestion run is
+changed back to `running`, and both recovery and ingestion terminal states become explicit. The
+command emits only a compact JSON result.
 
 ## Verification
 

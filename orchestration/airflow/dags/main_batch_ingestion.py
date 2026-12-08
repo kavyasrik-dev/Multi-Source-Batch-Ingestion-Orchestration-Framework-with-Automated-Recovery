@@ -8,7 +8,12 @@ from airflow.sdk import DAG, Param, get_current_context, task
 from airflow.utils.task_group import TaskGroup
 
 from app.ingestion.airflow_runtime import AirflowBatchRuntime
-from app.recovery.airflow import run_airflow_stage, terminal_failure_callback
+from app.recovery.airflow import (
+    run_airflow_stage,
+    task_retry_callback,
+    task_success_callback,
+    terminal_failure_callback,
+)
 
 
 def _runtime() -> AirflowBatchRuntime:
@@ -31,6 +36,8 @@ with DAG(
         "max_retry_delay": timedelta(minutes=15),
         "execution_timeout": timedelta(minutes=30),
         "on_failure_callback": terminal_failure_callback,
+        "on_retry_callback": task_retry_callback,
+        "on_success_callback": task_success_callback,
     },
     params={
         "dataset": Param("orders", type="string", enum=["orders"]),

@@ -19,7 +19,7 @@ help:
 	@echo "compose-verify: verify health, bucket initialization and restart persistence"
 	@echo "airflow-init / airflow-up / airflow-stop: local Airflow lifecycle"
 	@echo "airflow-verify: check API, scheduler, DAG discovery and smoke DAG"
-	@echo "recover-batch: resume BATCH_ID from RECOVERY_MODE=auto|raw|staging|publish"
+	@echo "recover-batch: audited replay using BATCH_ID, OPERATOR_ID and REMEDIATION_REASON"
 
 install-dev:
 	$(PYTHON) -m pip install -e ".[dev]"
@@ -89,5 +89,8 @@ airflow-verify:
 
 recover-batch:
 	@test -n "$(BATCH_ID)" || (echo "BATCH_ID is required" && exit 2)
+	@test -n "$(OPERATOR_ID)" || (echo "OPERATOR_ID is required" && exit 2)
+	@test -n "$(REMEDIATION_REASON)" || (echo "REMEDIATION_REASON is required" && exit 2)
 	$(AIRFLOW_STACK) exec airflow-scheduler python -m app.recovery.cli \
-		--batch-id "$(BATCH_ID)" --mode "$(or $(RECOVERY_MODE),auto)"
+		--batch-id "$(BATCH_ID)" --mode "$(or $(RECOVERY_MODE),auto)" \
+		--operator "$(OPERATOR_ID)" --reason "$(REMEDIATION_REASON)"

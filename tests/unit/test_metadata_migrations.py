@@ -23,6 +23,8 @@ def test_migration_assets_are_packaged_as_paired_versions():
         "0006_safe_publication.down.sql",
         "0007_task_attempts.up.sql",
         "0007_task_attempts.down.sql",
+        "0008_operational_events.up.sql",
+        "0008_operational_events.down.sql",
     }
 
 
@@ -39,6 +41,14 @@ def test_task_attempt_migration_persists_category_and_unique_try_identity():
     assert "error_category" in sql
     assert "'transient', 'permanent', 'data_quality'" in sql
     assert "UNIQUE (dag_id, dag_run_id, task_id, try_number)" in sql
+
+
+def test_operational_event_migration_is_append_only_and_traceable():
+    sql = (MIGRATIONS / "0008_operational_events.up.sql").read_text(encoding="utf-8")
+    assert "CREATE TABLE operational_event" in sql
+    assert "event_key text NOT NULL UNIQUE" in sql
+    assert "trace_id uuid NOT NULL" in sql
+    assert "task_succeeded" in sql and "recovery_failed" in sql
 
 
 def test_missing_migration_version_does_not_open_transaction(tmp_path):

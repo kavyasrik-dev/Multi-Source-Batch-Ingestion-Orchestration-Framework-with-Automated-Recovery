@@ -34,10 +34,12 @@ Rejected rows are deterministic newline-delimited JSON stored in the `rejected` 
 
 ```text
 source=<source>/logical_date=YYYY-MM-DD/batch_id=<uuid>/
-  rejections/rejected-<sha256-prefix>.jsonl
+  rejected/reason=transformation/trace_id=<trace-uuid>/rejected-<sha256-prefix>.jsonl
 ```
 
-Rows are ordered exactly as extracted, and reason keys and JSON keys are sorted. Common
+Each document carries source, batch, deterministic trace and reason-category fields. Sensitive
+record values are redacted. Rows are ordered exactly as extracted, and reason keys and JSON keys
+are sorted. Common
 non-JSON values such as timestamps, decimals, UUIDs and bytes have explicit stable
 representations. If no row fails, no rejected object is written.
 

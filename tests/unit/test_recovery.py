@@ -3,6 +3,8 @@
 from datetime import date
 from uuid import UUID
 
+import pytest
+
 from app.common.storage.manifest import BatchManifest
 from app.common.storage.minio import sha256_bytes
 from app.ingestion.airflow_runtime import AirflowBatchRuntime
@@ -117,6 +119,24 @@ def test_interruption_after_staging_write_skips_transformation_when_evidence_is_
 
 
 def test_recovery_command_requires_explicit_canonical_batch_and_mode():
-    args = build_parser().parse_args(["--batch-id", str(BATCH_ID), "--mode", "staging"])
+    args = build_parser().parse_args(
+        [
+            "--batch-id",
+            str(BATCH_ID),
+            "--mode",
+            "staging",
+            "--operator",
+            "on-call@example.test",
+            "--reason",
+            "schema mapping corrected",
+        ]
+    )
     assert args.batch_id == BATCH_ID
     assert args.mode == "staging"
+    assert args.operator == "on-call@example.test"
+    assert args.reason == "schema mapping corrected"
+
+
+def test_recovery_command_rejects_missing_audit_context():
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--batch-id", str(BATCH_ID)])

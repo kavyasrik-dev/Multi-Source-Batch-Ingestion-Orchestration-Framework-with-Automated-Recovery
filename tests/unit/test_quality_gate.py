@@ -1,6 +1,7 @@
 """Reusable rules, thresholds, persistence, rejected evidence, and publication gate tests."""
 
 import hashlib
+import json
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import MappingProxyType
@@ -8,6 +9,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 import pytest
 
+from app.common.observability import REDACTED, batch_trace_id
 from app.common.storage.minio import StoredObject
 from app.connectors.base import ExtractedBatch, SourceMetadata, SourceObject, SourceRecord
 from app.transformation.orders import OrderMapping, OrderTransformer
@@ -199,6 +201,14 @@ def test_warning_only_batch_persists_issues_but_still_publishes():
         in summary.database_record["details"]["rejected_uris"]
     )
     assert len(store.objects) == 1
+    [(location, (payload, _))] = list(store.objects.items())
+    [document] = [json.loads(line) for line in payload.splitlines()]
+    assert document["source"] == "orders-api"
+    assert document["batch_id"] == str(OUTPUT_BATCH_ID)
+    assert document["trace_id"] == str(batch_trace_id(OUTPUT_BATCH_ID))
+    assert document["reason_category"] == "data_quality"
+    assert document["values"]["customer_id"] == REDACTED
+    assert "reason=data_quality" in location[1]
 
 
 def test_blocking_duplicate_prevents_any_staging_publication():

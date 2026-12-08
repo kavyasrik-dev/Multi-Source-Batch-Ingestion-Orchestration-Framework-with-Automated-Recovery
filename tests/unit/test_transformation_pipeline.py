@@ -9,6 +9,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 import pytest
 
+from app.common.observability import REDACTED, batch_trace_id
 from app.common.storage.minio import StoredObject
 from app.connectors.base import ExtractedBatch, SourceMetadata, SourceObject, SourceRecord
 from app.transformation.orders import OrderMapping, OrderTransformer
@@ -161,6 +162,14 @@ def test_malformed_rows_are_isolated_with_actionable_reasons_and_raw_values():
     documents = [json.loads(line) for line in payload.splitlines()]
     assert [document["line_number"] for document in documents] == [2, 3, 4]
     assert documents[0]["values"]["total"] == "1.999"
+    assert documents[0]["source"] == "legacy-orders"
+    assert documents[0]["batch_id"] == str(BATCH_ID)
+    assert documents[0]["trace_id"] == str(batch_trace_id(BATCH_ID))
+    assert documents[0]["reason_category"] == "transformation"
+    assert documents[0]["values"]["buyer"] == REDACTED
+    assert documents[0]["values"]["memo"] == REDACTED
+    assert "reason=transformation" in location[1]
+    assert f"trace_id={batch_trace_id(BATCH_ID)}" in location[1]
     assert len(publisher.calls[0][0]) == 1
 
 

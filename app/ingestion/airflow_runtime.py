@@ -18,13 +18,14 @@ import pyarrow.parquet as pq
 
 from app.common.contracts.orders import OrderRecord, parse_order
 from app.common.metadata.repository import MetadataRepository
+from app.common.observability import batch_trace_id
 from app.common.storage.manifest import BatchManifest, ManifestRegistrar
 from app.common.storage.minio import MinioObjectStore
 from app.common.storage.naming import DataZone, data_object_key
 from app.connectors.base import ExtractedBatch, SourceMetadata, SourceObject, SourceRecord
 from app.ingestion.registry import DefaultAdapterFactory, RegistryConfig, SourceRegistry
 from app.publication.safe import PublishCounts, PublishRequest, SafeBatchPublisher
-from app.recovery.policy import DataQualityFailure
+from app.recovery.policy import DataQualityFailure, classify_failure
 from app.transformation.orders import OrderMapping, OrderTransformer
 from app.transformation.pipeline import TransformationPipeline
 from app.transformation.publication import MinioParquetPublisher
@@ -404,6 +405,11 @@ class AirflowBatchRuntime:
         with psycopg.connect(self.database_url, autocommit=True) as connection:
             return self._repository(connection).record_task_attempt(**values)
 
+    def record_event(self, **values: object) -> dict:
+        """Append one immutable redacted operational event."""
+        with psycopg.connect(self.database_url, autocommit=True) as connection:
+            return self._repository(connection).append_operational_event(**values)
+
     def fail_run(
         self,
         reference: dict[str, object],
@@ -435,10 +441,18 @@ class AirflowBatchRuntime:
             "error_message": error_message,
         }
 
-    def recover(self, batch_id: UUID, mode: str = "auto") -> dict[str, object]:
-        """Resume an explicit failed batch from the requested verified safe boundary."""
+    def recover(
+        self,
+        batch_id: UUID,
+        mode: str,
+        operator_id: str,
+        remediation_reason: str,
+    ) -> dict[str, object]:
+        """Resume an explicit failed batch with immutable operator audit evidence."""
         if mode not in {"auto", "raw", "staging", "publish"}:
             raise ValueError("mode must be auto, raw, staging, or publish")
+        if not operator_id.strip() or not remediation_reason.strip():
+            raise ValueError("operator ID and remediation reason are required")
         with psycopg.connect(self.database_url, autocommit=True) as connection:
             repository = self._repository(connection)
             state = repository.load_batch_recovery(batch_id)
@@ -446,9 +460,18 @@ class AirflowBatchRuntime:
                 raise ValueError(f"batch run is not recoverable from {state['run_status']}")
             if state["logical_date"] is None:
                 raise ValueError("batch has no durable raw landing boundary to recover")
-            event = repository.start_recovery(batch_id, mode)
+            event = repository.start_recovery(batch_id, mode, operator_id, remediation_reason)
             if state["run_status"] == "failed":
                 repository.transition("ingestion_run", state["run_id"], "failed", "running")
+            self._append_recovery_event(
+                repository,
+                event,
+                state,
+                "recovery_started",
+                "info",
+                operator_id,
+                remediation_reason,
+            )
         reference = {
             "dataset": "orders",
             "source": state["source_name"],
@@ -460,7 +483,7 @@ class AirflowBatchRuntime:
             "batch_id": str(batch_id),
         }
         try:
-            if mode == "staging" or mode == "publish":
+            if mode in {"staging", "publish"}:
                 reference = self._required_restored(
                     self._restore_staging(reference), "staging_written"
                 )
@@ -479,19 +502,76 @@ class AirflowBatchRuntime:
                 reference = self.validate(reference)
             reference = self.publish(reference)
             result = self.finalize(reference)
-        except Exception:
+        except Exception as exc:
             with psycopg.connect(self.database_url, autocommit=True) as connection:
                 repository = self._repository(connection)
+                decision = classify_failure(exc)
+                self._append_recovery_event(
+                    repository,
+                    event,
+                    state,
+                    "recovery_failed",
+                    "error",
+                    operator_id,
+                    remediation_reason,
+                    error_category=decision.category.value,
+                    error_type=decision.error_type,
+                    error_message=decision.message,
+                )
                 repository.transition("recovery_event", event["id"], "running", "failed")
                 run = repository.get("ingestion_run", state["run_id"])
                 if run is not None and run["status"] == "running":
                     repository.transition("ingestion_run", state["run_id"], "running", "failed")
             raise
         with psycopg.connect(self.database_url, autocommit=True) as connection:
-            self._repository(connection).transition(
-                "recovery_event", event["id"], "running", "succeeded"
+            repository = self._repository(connection)
+            self._append_recovery_event(
+                repository,
+                event,
+                state,
+                "recovery_succeeded",
+                "info",
+                operator_id,
+                remediation_reason,
             )
-        return {**result, "recovery_attempt": event["attempt"], "replay_mode": mode}
+            repository.transition("recovery_event", event["id"], "running", "succeeded")
+        return {
+            **result,
+            "recovery_attempt": event["attempt"],
+            "replay_mode": mode,
+            "operator_id": operator_id,
+        }
+
+    @staticmethod
+    def _append_recovery_event(
+        repository: MetadataRepository,
+        recovery: dict[str, object],
+        state: dict[str, object],
+        event_type: str,
+        severity: str,
+        operator_id: str,
+        remediation_reason: str,
+        **error: object,
+    ) -> dict:
+        batch_id = state["id"]
+        event_key = f"recovery:{batch_id}:{recovery['attempt']}:{event_type}"
+        return repository.append_operational_event(
+            event_key=event_key,
+            trace_id=batch_trace_id(batch_id),
+            event_type=event_type,
+            severity=severity,
+            source="operator_replay",
+            ingestion_run_id=state["run_id"],
+            batch_id=batch_id,
+            context={
+                "operator_id": operator_id,
+                "remediation_reason": remediation_reason,
+                "mode": recovery["details"]["mode"],
+                "recovery_attempt": recovery["attempt"],
+                "original_run_status": state["run_status"],
+                **error,
+            },
+        )
 
     @staticmethod
     def _required_restored(reference: dict[str, object] | None, step: str) -> dict[str, object]:

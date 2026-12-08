@@ -12,6 +12,8 @@ from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from app.common.observability import redact
+
 
 class DuplicateBatch(ValueError):
     """The source already owns this logical batch key."""
@@ -41,6 +43,10 @@ class PublicationConflict(ValueError):
     """A batch is not validated, reconciled, or consistent with an earlier publication."""
 
 
+class OperationalEventConflict(ValueError):
+    """An event key was reused with different immutable audit content."""
+
+
 class MetadataRepository:
     """Use a dedicated connection, preferably autocommit=True.
 
@@ -58,6 +64,7 @@ class MetadataRepository:
             "validation_result",
             "recovery_event",
             "task_attempt",
+            "operational_event",
         }
     )
 
@@ -416,10 +423,14 @@ class MetadataRepository:
                 raise KeyError(batch_id)
             return row
 
-    def start_recovery(self, batch_id: UUID, mode: str) -> dict:
+    def start_recovery(
+        self, batch_id: UUID, mode: str, operator_id: str, remediation_reason: str
+    ) -> dict:
         """Atomically allocate and start the next explicit recovery attempt."""
         if mode not in {"auto", "raw", "staging", "publish"}:
             raise ValueError("unsupported recovery mode")
+        if not operator_id.strip() or not remediation_reason.strip():
+            raise ValueError("operator ID and remediation reason are required")
         with self._cursor() as cur:
             cur.execute(
                 """SELECT run_id FROM batch_manifest WHERE id = %s FOR UPDATE""",
@@ -439,7 +450,19 @@ class MetadataRepository:
                 """INSERT INTO recovery_event
                 (id, batch_id, run_id, attempt, action, status, details)
                 VALUES (%s, %s, %s, %s, 'replay', 'pending', %s)""",
-                (event_id, batch_id, batch["run_id"], attempt, Jsonb({"mode": mode})),
+                (
+                    event_id,
+                    batch_id,
+                    batch["run_id"],
+                    attempt,
+                    Jsonb(
+                        {
+                            "mode": mode,
+                            "operator_id": operator_id,
+                            "remediation_reason": remediation_reason,
+                        }
+                    ),
+                ),
             )
             cur.execute(
                 """UPDATE recovery_event SET status = 'running'
@@ -751,3 +774,79 @@ class MetadataRepository:
                 ),
             )
             return cur.fetchone()
+
+    def append_operational_event(
+        self,
+        *,
+        event_key: str,
+        trace_id: UUID,
+        event_type: str,
+        severity: str,
+        source: str,
+        context: dict[str, Any],
+        ingestion_run_id: UUID | None = None,
+        batch_id: UUID | None = None,
+        dag_id: str | None = None,
+        dag_run_id: str | None = None,
+        task_id: str | None = None,
+        try_number: int | None = None,
+    ) -> dict:
+        """Append one redacted immutable event, returning an identical callback replay."""
+        safe_context = redact(context)
+        values = {
+            "trace_id": trace_id,
+            "event_type": event_type,
+            "severity": severity,
+            "source": source,
+            "ingestion_run_id": ingestion_run_id,
+            "batch_id": batch_id,
+            "dag_id": dag_id,
+            "dag_run_id": dag_run_id,
+            "task_id": task_id,
+            "try_number": try_number,
+            "context": safe_context,
+        }
+        with self._cursor() as cur:
+            cur.execute(
+                """INSERT INTO operational_event
+                (id, event_key, trace_id, event_type, severity, source,
+                 ingestion_run_id, batch_id, dag_id, dag_run_id, task_id, try_number, context)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (event_key) DO NOTHING RETURNING *""",
+                (
+                    uuid4(),
+                    event_key,
+                    trace_id,
+                    event_type,
+                    severity,
+                    source,
+                    ingestion_run_id,
+                    batch_id,
+                    dag_id,
+                    dag_run_id,
+                    task_id,
+                    try_number,
+                    Jsonb(safe_context),
+                ),
+            )
+            row = cur.fetchone()
+            if row is not None:
+                return row
+            cur.execute(
+                "SELECT * FROM operational_event WHERE event_key = %s",
+                (event_key,),
+            )
+            row = cur.fetchone()
+            if row is None or any(row[key] != value for key, value in values.items()):
+                raise OperationalEventConflict(event_key)
+            return row
+
+    def list_operational_events(self, batch_id: UUID) -> tuple[dict, ...]:
+        """Return the immutable audit history for one batch in occurrence order."""
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT * FROM operational_event WHERE batch_id = %s
+                ORDER BY created_at, id""",
+                (batch_id,),
+            )
+            return tuple(cur.fetchall())

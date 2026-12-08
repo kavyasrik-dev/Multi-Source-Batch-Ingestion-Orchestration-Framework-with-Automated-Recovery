@@ -1,7 +1,7 @@
 # Multi-Source Batch Ingestion Framework
 
-Day 18 adds durable step checkpoints, verified skip/resume behavior, retained-raw replay and an
-explicit failed-batch recovery command. It builds on classified retries, the scheduled Airflow DAG,
+Day 19 adds structured Airflow lifecycle events, traceable rejected-row evidence, redacted JSON
+logs and audited operator remediation. It builds on durable checkpoints, classified retries,
 restart-safe MinIO handoffs and manifest-last reconciled publication.
 No CI/CD is configured. See [local infrastructure](docs/design/local-infrastructure.md)
 for setup, service endpoints and the outstanding live Docker verification.
@@ -35,6 +35,8 @@ See [failure policy](docs/design/failure-policy.md) for error categories, retry 
 persistence, terminal outcomes and failure-injection verification.
 See [restart-safe recovery](docs/design/restart-safe-recovery.md) for durable boundaries, replay
 modes, output verification and interruption behavior.
+See [failure events and dead letters](docs/design/failure-events-dead-letter.md) for callback audit
+events, trace identifiers, rejected-object layout, redaction and operator remediation.
 
 ## Prerequisites and setup
 

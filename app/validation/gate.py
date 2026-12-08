@@ -10,6 +10,7 @@ from typing import Protocol
 from uuid import UUID
 
 from app.common.contracts.orders import OrderRecord
+from app.common.observability import batch_trace_id, redact
 from app.common.storage.minio import MinioObjectStore, StoredObject
 from app.common.storage.naming import DataZone, batch_prefix
 from app.validation.rules import QualityRule, RuleViolation
@@ -210,16 +211,21 @@ class QualityGate:
         ingest_date: date,
         batch_id: UUID,
     ) -> StoredObject | None:
+        trace_id = batch_trace_id(batch_id)
         documents = []
         for summary in summaries:
             for violation in summary.violations:
                 document = {
+                    "source": source,
+                    "batch_id": str(batch_id),
+                    "trace_id": str(trace_id),
+                    "reason_category": "data_quality",
                     "rule": summary.name,
                     "outcome": summary.outcome.value,
                     "record_index": violation.record_index,
                     "reason": violation.reason,
-                    "record": (
-                        _json_value(rows[violation.record_index])
+                    "values": (
+                        _json_value(redact(rows[violation.record_index]))
                         if violation.record_index is not None
                         else None
                     ),
@@ -235,7 +241,10 @@ class QualityGate:
             + "\n"
         ).encode()
         digest = hashlib.sha256(payload).hexdigest()[:16]
-        key = f"{batch_prefix(source, ingest_date, batch_id)}/rejections/quality-{digest}.jsonl"
+        key = (
+            f"{batch_prefix(source, ingest_date, batch_id)}/rejected/"
+            f"reason=data_quality/trace_id={trace_id}/quality-{digest}.jsonl"
+        )
         return self.store.upload_if_absent(
             DataZone.REJECTED.bucket,
             key,

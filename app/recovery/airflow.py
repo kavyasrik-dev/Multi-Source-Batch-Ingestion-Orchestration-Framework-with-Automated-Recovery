@@ -4,6 +4,7 @@ import logging
 from collections.abc import Callable
 from uuid import UUID
 
+from app.common.observability import event_trace_id, structured_log
 from app.recovery.policy import classify_failure
 
 LOGGER = logging.getLogger(__name__)
@@ -57,13 +58,22 @@ def terminal_failure_callback(context: dict[str, object]) -> None:
         exception if isinstance(exception, BaseException) else RuntimeError("task failed")
     )
     task_instance = context["task_instance"]
-    reference = task_instance.xcom_pull(task_ids="batch_lifecycle.register_run")
+    reference = _callback_reference(task_instance)
     if not isinstance(reference, dict) or "run_id" not in reference:
+        _persist_callback_event(context, "task_failed", "error", decision=decision)
         return
     try:
         from app.ingestion.airflow_runtime import AirflowBatchRuntime
 
         runtime = AirflowBatchRuntime.from_environment()
+        _persist_callback_event(
+            context,
+            "task_failed",
+            "error",
+            decision=decision,
+            runtime=runtime,
+            reference=reference,
+        )
         runtime.record_attempt(
             dag_id=context["dag"].dag_id,
             dag_run_id=context["run_id"],
@@ -84,8 +94,89 @@ def terminal_failure_callback(context: dict[str, object]) -> None:
             error_type=decision.error_type,
             error_message=decision.message,
         )
-    except Exception:
-        LOGGER.exception("failed to persist terminal ingestion-run outcome")
+    except Exception as exc:
+        structured_log(
+            LOGGER,
+            logging.ERROR,
+            "callback_persistence_failed",
+            {"callback": "terminal_failure", "error_type": type(exc).__name__},
+        )
+
+
+def task_success_callback(context: dict[str, object]) -> None:
+    """Append one idempotent successful-task event with compact operational context."""
+    _persist_callback_event(context, "task_succeeded", "info")
+
+
+def task_retry_callback(context: dict[str, object]) -> None:
+    """Append a retry event while preserving the original failed try."""
+    exception = context.get("exception")
+    decision = classify_failure(
+        exception if isinstance(exception, BaseException) else RuntimeError("task retrying")
+    )
+    _persist_callback_event(context, "task_retrying", "warning", decision=decision)
+
+
+def _persist_callback_event(
+    context: dict[str, object],
+    event_type: str,
+    severity: str,
+    *,
+    decision=None,
+    runtime=None,
+    reference: dict[str, object] | None = None,
+) -> None:
+    task_instance = context["task_instance"]
+    reference = reference or _callback_reference(task_instance)
+    batch_id = _optional_uuid(reference, "batch_id")
+    run_id = _optional_uuid(reference, "run_id")
+    event_key = (
+        f"airflow:{context['dag'].dag_id}:{context['run_id']}:"
+        f"{task_instance.task_id}:{task_instance.try_number}:{event_type}"
+    )
+    event_context = {
+        "map_index": getattr(task_instance, "map_index", -1),
+        "operator": type(getattr(task_instance, "task", None)).__name__,
+        "source": reference.get("source") if isinstance(reference, dict) else None,
+        "error_category": decision.category.value if decision is not None else None,
+        "error_type": decision.error_type if decision is not None else None,
+        "error_message": decision.message if decision is not None else None,
+    }
+    try:
+        if runtime is None:
+            from app.ingestion.airflow_runtime import AirflowBatchRuntime
+
+            runtime = AirflowBatchRuntime.from_environment()
+        runtime.record_event(
+            event_key=event_key,
+            trace_id=event_trace_id(event_key, batch_id),
+            event_type=event_type,
+            severity=severity,
+            source="airflow",
+            ingestion_run_id=run_id,
+            batch_id=batch_id,
+            dag_id=context["dag"].dag_id,
+            dag_run_id=context["run_id"],
+            task_id=task_instance.task_id,
+            try_number=task_instance.try_number,
+            context=event_context,
+        )
+        structured_log(LOGGER, logging.INFO, event_type, {"event_key": event_key, **event_context})
+    except Exception as exc:
+        structured_log(
+            LOGGER,
+            logging.ERROR,
+            "callback_event_failed",
+            {"event_type": event_type, "error_type": type(exc).__name__},
+        )
+
+
+def _callback_reference(task_instance) -> dict[str, object] | None:
+    current = task_instance.xcom_pull(task_ids=task_instance.task_id)
+    if isinstance(current, dict):
+        return current
+    registered = task_instance.xcom_pull(task_ids="batch_lifecycle.register_run")
+    return registered if isinstance(registered, dict) else None
 
 
 def _record(
@@ -108,8 +199,13 @@ def _record(
             error_type=error_type,
             error_message=error_message,
         )
-    except Exception:
-        LOGGER.exception("failed to persist task attempt; original task outcome is preserved")
+    except Exception as exc:
+        structured_log(
+            LOGGER,
+            logging.ERROR,
+            "task_attempt_persistence_failed",
+            {"error_type": type(exc).__name__, "status": status},
+        )
 
 
 def _optional_uuid(reference: dict[str, object] | None, key: str) -> UUID | None:

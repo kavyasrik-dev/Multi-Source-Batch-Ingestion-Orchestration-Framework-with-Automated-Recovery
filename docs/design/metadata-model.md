@@ -21,12 +21,14 @@ configuration and diagnostic details, never passwords or tokens.
 | `validation_result` | batch FK; unique `(batch_id, rule_name, attempt)` | Append-only rule outcome and checked/failed counts |
 | `recovery_event` | composite batch/run FK; unique `(batch_id, attempt)` | Recovery action, state and diagnostic details |
 | `task_attempt` | unique `(dag_id, dag_run_id, task_id, try_number)` | Airflow try outcome and failure category, optionally linked to ingestion run/batch |
+| `operational_event` | unique event key; optional run/batch FKs | Append-only Airflow and operator lifecycle event with stable trace ID and redacted context |
 | `source_watermark` | source PK/FK; optimistic-lock version | Published incremental position and durable output reference |
 
 Foreign keys restrict deletes, preserving history. The repository only exposes
 deletion for unused sources; retire used sources with `enabled=False`. No blanket
 delete or arbitrary table update API is provided. Validation outcomes and recovery
-attempt identity are append-only by repository convention, not database privileges.
+attempt identity and operational events are append-only by repository convention, not database
+privileges. Operational context is recursively redacted again at the repository boundary.
 
 A logical batch key is an exact, case-sensitive source-specific identifier such as
 a source partition plus extraction window. The caller must canonicalize it. The

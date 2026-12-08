@@ -38,10 +38,11 @@ Every warning or failure with a record index is written as deterministic JSONL b
 
 ```text
 s3://rejected/source=<source>/logical_date=YYYY-MM-DD/batch_id=<output-uuid>/
-  rejections/quality-<sha256-prefix>.jsonl
+  rejected/reason=data_quality/trace_id=<trace-uuid>/quality-<sha256-prefix>.jsonl
 ```
 
-Documents include rule, outcome, record index, reason and the canonical record. Batch
+Documents include source, batch and trace IDs, reason category, rule, outcome, record index, reason
+and the canonical values. Credentials, tokens, customer identifiers and notes are redacted. Batch
 issues such as an empty accepted set use a null record index. Existing transformation
 rejection URIs and the quality issue URI are deduplicated and stored in each PostgreSQL
 summary's `details.rejected_uris`; invalid rows are therefore never silently discarded.
